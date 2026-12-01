@@ -2,22 +2,27 @@
 
 ## Fase aktif
 
-Fase 0 — Fondasi (mulai 2026-12-01)
+Fase 1 — Lokal + env + secret (mulai 2026-12-01). Fase 0 LULUS, tag `team-phase-0`.
 
-## Tugas
+## Tugas Fase 1
 
 | Tugas | Judul | Status |
 |---|---|---|
-| 0-1 | core: id, format_version, kompatibilitas | DONE |
-| 0-2 | skeleton crate team | DONE |
-| 0-3 | layout tulis Collection → folder | DONE |
-| 0-4 | layout baca folder → Collection | DONE |
-| 0-5 | round-trip, determinisme, path traversal | DONE |
-| 0-6 | Convert to Team Collection | DONE |
+| 1-1 | `secrets`: tulis nilai secret ke store lokal, repo hanya nama | TODO |
+| 1-2 | Keychain (crate `keyring`) + fallback file lokal | TODO |
+| 1-3 | scanner token (JWT, Bearer, key panjang) | TODO |
+| 1-4 | resolusi variabel di engine | TODO |
+| 1-5 | form "Isi secret yang dibutuhkan" + hook UI | TODO |
 
 ## Selesai
 
-Belum ada.
+- Fase 0: 6 tugas (0-1 … 0-6), gate lulus, commit `906ac21`, tag `team-phase-0`.
+
+## Riwayat gate
+
+| Fase | Status | Tag | Gate |
+|---|---|---|---|
+| 0 | LULUS (risiko secret dijadwalkan Fase 1) | `team-phase-0` | `docs/team/gates/phase-0.md` |
 
 ## Blocker
 
