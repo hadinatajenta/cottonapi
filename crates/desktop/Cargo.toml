@@ -1,0 +1,23 @@
+[package]
+name = "cottonapi-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cottonapi-desktop"
+path = "src/main.rs"
+
+[dependencies]
+cottonapi-core.workspace = true
+cottonapi-import.workspace = true
+cottonapi-discovery.workspace = true
+cottonapi-engine.workspace = true
+eframe.workspace = true
+egui-phosphor.workspace = true
+rfd.workspace = true
+image.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
