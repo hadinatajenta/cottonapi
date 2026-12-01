@@ -37,6 +37,34 @@ Format: konteks, opsi, pilihan, alasan. Prioritas: keamanan data dan secret, kom
 - Pilihan: `OnceLock<Mutex<BTreeMap<PathBuf, CachedGit>>>` di modul view, key path repo; entry didaftarkan setiap render sidebar dan dibersihkan bila collection hilang.
 - Alasan: isolasi logika baru, tidak mengubah format workspace, dan thread latar bisa mengakses cache tanpa menyentuh UI state.
 
+## D-016: Model izin dua lapis dengan default aman
+
+- Konteks: plan memakai GitHub sebagai penegakan nyata dan `cotton.team.json` untuk UX.
+- Opsi: (a) hanya mengandalkan GitHub, (b) config lokal permisif tanpa default, (c) default `qa` dengan `auth/**` terlindungi.
+- Pilihan: role `admin`/`developer`/`qa`/`viewer`, protected path default `auth/**`, config hilang/rusak diperlakukan sebagai default aman.
+- Alasan: mencegah perubahan tidak sah saat config belum dibuat; GitHub tetap menjadi penegakan akhir saat push/PR.
+
+## D-017: Propose changes memakai branch dan URL compare
+
+- Konteks: role tanpa izin push harus tetap bisa mengusulkan perubahan tanpa OAuth/server.
+- Opsi: (a) menambah GitHub App/OAuth, (b) memakai `gh` CLI bila ada dan URL compare sebagai fallback.
+- Pilihan: branch `<role>/<user>/<tanggal>`, commit, push branch, lalu `gh pr create` atau URL compare GitHub.
+- Alasan: tanpa dependensi jaringan baru, memakai autentikasi Git pengguna, dan tetap berfungsi tanpa `gh`.
+
+## D-018: Autocomplete berbasis kursor dengan satu jalur penerapan
+
+- Konteks: fungsi lama memakai `rfind("{{")` seluruh teks dan mengganti sampai akhir teks.
+- Opsi: (a) menambah offset pada fungsi lama, (b) mendesain ulang dengan `VariableEdit { start, end }`.
+- Pilihan: `variable_suggestions(text, cursor, vars)` + `apply_variable_suggestion`; Tab, Enter, dan klik memakai jalur yang sama; kursor dipulihkan lewat `TextEditState`.
+- Alasan: teks setelah token tidak hilang, mendukung multibyte, dan perilaku semua cara penerimaan konsisten.
+
+## D-019: Butir UX yang ditunda
+
+- Konteks: beberapa detail plan tidak termasuk kriteria gate dan membutuhkan perubahan pada file yang dibatasi.
+- Opsi: (a) memaksa implementasi sekarang, (b) menunda dengan catatan.
+- Pilihan: menunda (1) file watcher/banner tab, (2) label sumber variabel, (3) pewarnaan variabel tidak terdefinisi, (4) popup mengikuti kursor eksak, (5) pembuatan state merge otomatis dari konflik Git.
+- Alasan: tidak mengubah kriteria gate; risiko dan alasannya dicatat di gate fase terkait dan `FINAL_REPORT.md`.
+
 ## D-010: Urutan efektif resolusi variabel
 
 - Konteks: plan menulis urutan `local override → secret → env aktif → collection → folder → request`. Engine yang ada sudah menetapkan `request > folder > collection > environment`; membalik urutan itu akan merusak kompatibilitas dan membuat variabel request kalah dari variabel collection.
