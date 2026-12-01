@@ -2,7 +2,7 @@
 
 ## Fase aktif
 
-Fase U — Variable autocomplete (mulai 2026-12-01). Fase 0–4 LULUS.
+SELESAI — semua fase (0, 1, 2, 3, 4, U) telah melewati gate. FINAL_REPORT.md ditulis.
 
 ## Tugas Fase 3
 
@@ -42,6 +42,7 @@ Fase U — Variable autocomplete (mulai 2026-12-01). Fase 0–4 LULUS.
 - Fase 2: 5 tugas (2-1 … 2-5), gate lulus dengan DEFERRED file watcher, tag `team-phase-2`.
 - Fase 3: 5 tugas (3-1 … 3-5), gate lulus, tag `team-phase-3`.
 - Fase 4: 5 tugas (4-1 … 4-5), gate lulus dengan catatan UX read-only, tag `team-phase-4`.
+- Fase U: 2 tugas (U-1, U-2), gate lulus dengan 3 butir UX DEFERRED, tag `team-phase-U`.
 
 ## Riwayat gate
 
@@ -52,17 +53,20 @@ Fase U — Variable autocomplete (mulai 2026-12-01). Fase 0–4 LULUS.
 | 2 | LULUS (DEFERRED: file watcher/banner) | `team-phase-2` | `docs/team/gates/phase-2.md` |
 | 3 | LULUS | `team-phase-3` | `docs/team/gates/phase-3.md` |
 | 4 | LULUS (catatan: editor read-only belum disabled) | `team-phase-4` | `docs/team/gates/phase-4.md` |
+| U | LULUS (3 butir UX DEFERRED) | `team-phase-U` | `docs/team/gates/phase-U.md` |
 
 ## Tugas Fase U
 
 | Tugas | Judul | Status |
 |---|---|---|
-| U-1 | `variable_suggestions` berbasis kursor + kasus tepi | TODO |
-| U-2 | Terima dengan Enter/Tab/klik, ganti variabel lama, pasang di editor lain | TODO |
+| U-1 | `variable_suggestions` berbasis kursor + kasus tepi | DONE |
+| U-2 | Terima dengan Enter/Tab/klik, ganti variabel lama, pasang di editor lain | DONE |
 
 ## DEFERRED
 
 - Fase 2 item 11: file watcher + banner "Request diperbarui. Muat ulang?". Alasan: dependency `notify`, penanda stale per tab, dan penggabungan path tab; tidak termasuk kriteria gate. Lihat D-013.
+- Fase U: label sumber variabel, pewarnaan visual variabel tidak terdefinisi, popup mengikuti posisi kursor eksak. Lihat gate phase-U.
+- Fase 3/4: pembuatan state merge otomatis dari konflik `git pull` belum di-wire; resolver membaca `merge-state.json` yang ada.
 
 ## Blocker
 
