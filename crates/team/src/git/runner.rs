@@ -129,13 +129,14 @@ pub fn classify_error(stderr: &str) -> GitErrorKind {
     GitErrorKind::Other
 }
 
-const OFFLINE_PATTERNS: [&str; 6] = [
+const OFFLINE_PATTERNS: [&str; 7] = [
     "could not resolve host",
     "unable to access",
     "connection refused",
     "network is unreachable",
     "failed to connect",
     "timed out",
+    "does not appear to be a git repository",
 ];
 
 const AUTH_PATTERNS: [&str; 5] = [
@@ -312,6 +313,10 @@ mod tests {
             (
                 "fatal: could not read Username for 'https://example.test': terminal prompts disabled",
                 GitErrorKind::Auth,
+            ),
+            (
+                "fatal: '/missing/repo.git' does not appear to be a git repository",
+                GitErrorKind::Offline,
             ),
             (
                 "error: could not apply 1a2b3c4... change",
