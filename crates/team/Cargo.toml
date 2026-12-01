@@ -11,6 +11,15 @@ serde.workspace = true
 serde_json.workspace = true
 ulid = "1.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["linux-native-sync-persistent"] }
+
 [dev-dependencies]
 cottonapi-bru.workspace = true
 cottonapi-postman.workspace = true

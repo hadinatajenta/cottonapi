@@ -1,5 +1,15 @@
+mod keychain;
+mod local;
+mod store;
+
 use cottonapi_core::{Collection, Folder, Item, Variable};
 use serde::{Deserialize, Serialize};
+
+pub use keychain::KeychainStore;
+pub use local::{load_local_overrides, local_overrides_path, save_local_overrides, LocalOverrides};
+pub use store::{
+    account_name, secrets_file_path, FileStore, LayeredStore, SecretStore, KEYCHAIN_SERVICE,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SecretScope {

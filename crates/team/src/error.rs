@@ -5,6 +5,7 @@ pub enum TeamError {
     InvalidName(String),
     InvalidPath(String),
     Io(String),
+    Store(String),
 }
 
 pub type TeamResult<T> = Result<T, TeamError>;
@@ -15,6 +16,7 @@ impl fmt::Display for TeamError {
             TeamError::InvalidName(name) => write!(formatter, "invalid name: {name}"),
             TeamError::InvalidPath(path) => write!(formatter, "invalid path: {path}"),
             TeamError::Io(message) => write!(formatter, "io error: {message}"),
+            TeamError::Store(message) => write!(formatter, "store error: {message}"),
         }
     }
 }
