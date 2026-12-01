@@ -4,10 +4,14 @@ use cottonapi_core::{Collection, Folder, Item};
 use cottonapi_engine::ExecutionContext;
 use cottonapi_team::resolve::resolve_collection;
 use cottonapi_team::secrets::{
-    load_local_overrides, local_overrides_path, LayeredStore, SecretStore,
+    collect_secret_requirements, load_local_overrides, local_overrides_path, LayeredStore,
+    SecretEntry, SecretScope, SecretStore,
 };
+use eframe::egui;
 
-use crate::state::{CollectionEntry, RequestTabState, WorkspaceState};
+use crate::state::{CollectionEntry, RequestTabState, ToastTone, WorkspaceState};
+use crate::theme::Palette;
+use crate::ui_kit::{caption, field_label, icon, primary_button, secondary_button};
 
 pub fn resolved_with_store(
     entry: &CollectionEntry,
@@ -108,4 +112,197 @@ fn collect_folder_ancestors<'a>(root: &'a Folder, path: &[usize]) -> Vec<&'a Fol
     }
 
     ancestors
+}
+
+#[derive(Clone, Default)]
+struct SecretFormState {
+    open: bool,
+    collection_idx: usize,
+    values: Vec<String>,
+    error: Option<String>,
+}
+
+pub fn open_form(ctx: &egui::Context, collection_idx: usize, state: &mut WorkspaceState) {
+    let Some(entry) = state.collections.get(collection_idx) else {
+        state.set_toast(ToastTone::Error, "Collection not found");
+        return;
+    };
+
+    if repository(entry).is_none() {
+        state.set_toast(
+            ToastTone::Error,
+            "Fill required secrets is only available for team collections with a source folder",
+        );
+        return;
+    }
+
+    let form = SecretFormState {
+        open: true,
+        collection_idx,
+        values: Vec::new(),
+        error: None,
+    };
+    ctx.data_mut(|data| data.insert_temp(form_state_id(), form));
+}
+
+pub fn render_form(ctx: &egui::Context, palette: Palette, state: &mut WorkspaceState) {
+    let Some(mut form) = ctx.data_mut(|data| data.get_temp::<SecretFormState>(form_state_id()))
+    else {
+        return;
+    };
+    if !form.open {
+        return;
+    }
+
+    let Some(requirements) = requirements_for(state, form.collection_idx) else {
+        form.open = false;
+        ctx.data_mut(|data| data.insert_temp(form_state_id(), form));
+        return;
+    };
+
+    if form.values.len() != requirements.len() {
+        form.values.resize(requirements.len(), String::new());
+    }
+
+    let mut is_cancelled = false;
+    let mut is_save_requested = false;
+
+    egui::Window::new("Fill required secrets")
+        .id(egui::Id::new("team_secret_requirements_window"))
+        .resizable(false)
+        .collapsible(false)
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            caption(
+                ui,
+                palette,
+                "Values are stored in this device's Keychain and are never shared.",
+            );
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    let mut current_scope: Option<&SecretScope> = None;
+                    for (index, requirement) in requirements.iter().enumerate() {
+                        if current_scope != Some(&requirement.key.scope) {
+                            if current_scope.is_some() {
+                                ui.add_space(8.0);
+                            }
+                            let scope_text = scope_label(&requirement.key.scope);
+                            field_label(ui, palette, &scope_text);
+                            current_scope = Some(&requirement.key.scope);
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [180.0, 22.0],
+                                egui::Label::new(
+                                    egui::RichText::new(&requirement.key.name)
+                                        .size(12.5)
+                                        .color(palette.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.values[index])
+                                    .id_salt(("team_secret_value", index))
+                                    .password(true)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    }
+                });
+
+            if let Some(error) = &form.error {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(error).size(12.0).color(palette.danger));
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, icon::CHECK, "Save", true).clicked() {
+                    is_save_requested = true;
+                }
+                if secondary_button(ui, palette, icon::X, "Cancel", true).clicked() {
+                    is_cancelled = true;
+                }
+            });
+        });
+
+    if is_cancelled {
+        form.open = false;
+    }
+
+    if is_save_requested {
+        let save_result = match state.collections.get(form.collection_idx) {
+            Some(entry) => save_secret_values(entry, &requirements, &form.values),
+            None => Err(String::from("Collection not found")),
+        };
+
+        match save_result {
+            Ok(saved_count) => {
+                form.open = false;
+                form.error = None;
+                state.set_toast(
+                    ToastTone::Success,
+                    format!("Saved {saved_count} secret values"),
+                );
+            }
+            Err(message) => {
+                form.error = Some(message);
+            }
+        }
+    }
+
+    ctx.data_mut(|data| data.insert_temp(form_state_id(), form));
+}
+
+fn requirements_for(state: &WorkspaceState, collection_idx: usize) -> Option<Vec<SecretEntry>> {
+    state
+        .collections
+        .get(collection_idx)
+        .map(|entry| collect_secret_requirements(&entry.collection))
+}
+
+fn save_secret_values(
+    entry: &CollectionEntry,
+    requirements: &[SecretEntry],
+    values: &[String],
+) -> Result<usize, String> {
+    let Some(repository) = repository(entry) else {
+        return Err(String::from(
+            "Only team collections with a source folder can store secrets",
+        ));
+    };
+
+    let store = LayeredStore::open(repository);
+    let collection_id = collection_id(entry);
+    let mut saved_count = 0;
+
+    for (requirement, value) in requirements.iter().zip(values) {
+        if value.is_empty() {
+            continue;
+        }
+
+        store
+            .set(&collection_id, &requirement.key, value)
+            .map_err(|error| format!("Could not save `{}`: {error}", requirement.key.name))?;
+        saved_count += 1;
+    }
+
+    Ok(saved_count)
+}
+
+fn scope_label(scope: &SecretScope) -> String {
+    match scope {
+        SecretScope::Collection => String::from("Collection"),
+        SecretScope::Environment(name) => name.clone(),
+        SecretScope::Folder(locator) => format!("Folder {locator}"),
+        SecretScope::Request(locator) => format!("Request {locator}"),
+    }
+}
+
+fn form_state_id() -> egui::Id {
+    egui::Id::new("team_secret_requirements_form")
 }

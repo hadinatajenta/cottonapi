@@ -32,12 +32,21 @@ pub struct SecretEntry {
 }
 
 pub fn collect_secret_entries(collection: &Collection) -> Vec<SecretEntry> {
+    collect_entries(collection, false)
+}
+
+pub fn collect_secret_requirements(collection: &Collection) -> Vec<SecretEntry> {
+    collect_entries(collection, true)
+}
+
+fn collect_entries(collection: &Collection, include_empty: bool) -> Vec<SecretEntry> {
     let mut entries = Vec::new();
 
     collect_variables(
         &collection.root.variables,
         &SecretScope::Collection,
         &mut entries,
+        include_empty,
     );
 
     for environment in &collection.environments {
@@ -45,11 +54,12 @@ pub fn collect_secret_entries(collection: &Collection) -> Vec<SecretEntry> {
             &environment.variables,
             &SecretScope::Environment(environment.name.clone()),
             &mut entries,
+            include_empty,
         );
     }
 
-    collect_folder_entries(&collection.root, "", &mut entries);
-    collect_request_entries(&collection.root, "", &mut entries);
+    collect_folder_entries(&collection.root, "", &mut entries, include_empty);
+    collect_request_entries(&collection.root, "", &mut entries, include_empty);
 
     entries
 }
@@ -69,9 +79,19 @@ pub fn is_secret_value(variable: &Variable) -> bool {
     variable.secret && !variable.value.is_empty()
 }
 
-fn collect_variables(variables: &[Variable], scope: &SecretScope, entries: &mut Vec<SecretEntry>) {
+fn collect_variables(
+    variables: &[Variable],
+    scope: &SecretScope,
+    entries: &mut Vec<SecretEntry>,
+    include_empty: bool,
+) {
     for variable in variables {
-        if !variable.enabled || !is_secret_value(variable) {
+        let is_required = if include_empty {
+            variable.enabled && variable.secret
+        } else {
+            variable.enabled && is_secret_value(variable)
+        };
+        if !is_required {
             continue;
         }
 
@@ -85,7 +105,12 @@ fn collect_variables(variables: &[Variable], scope: &SecretScope, entries: &mut 
     }
 }
 
-fn collect_folder_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
+fn collect_folder_entries(
+    folder: &Folder,
+    parent_path: &str,
+    entries: &mut Vec<SecretEntry>,
+    include_empty: bool,
+) {
     for item in &folder.items {
         let Item::Folder(subfolder) = item else {
             continue;
@@ -93,23 +118,33 @@ fn collect_folder_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<
 
         let path = join_path(parent_path, &subfolder.name);
         let scope = SecretScope::Folder(locator(subfolder.id.as_deref(), &path));
-        collect_variables(&subfolder.variables, &scope, entries);
-        collect_folder_entries(subfolder, &path, entries);
+        collect_variables(&subfolder.variables, &scope, entries, include_empty);
+        collect_folder_entries(subfolder, &path, entries, include_empty);
     }
 }
 
-fn collect_request_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
+fn collect_request_entries(
+    folder: &Folder,
+    parent_path: &str,
+    entries: &mut Vec<SecretEntry>,
+    include_empty: bool,
+) {
     for item in &folder.items {
         match item {
             Item::Folder(subfolder) => {
                 let path = join_path(parent_path, &subfolder.name);
-                collect_request_entries(subfolder, &path, entries);
+                collect_request_entries(subfolder, &path, entries, include_empty);
             }
             Item::Request(request) => {
                 let path = join_path(parent_path, &request.name);
                 let scope = SecretScope::Request(locator(request.id.as_deref(), &path));
-                collect_variables(&request.variables, &scope, entries);
-                collect_variables(&request.post_response_variables, &scope, entries);
+                collect_variables(&request.variables, &scope, entries, include_empty);
+                collect_variables(
+                    &request.post_response_variables,
+                    &scope,
+                    entries,
+                    include_empty,
+                );
             }
         }
     }
@@ -263,6 +298,126 @@ mod tests {
         assert_eq!(entries[0].key.scope, SecretScope::Collection);
         assert_eq!(entries[0].key.name, "kept");
         assert_eq!(entries[0].value, "kept-value");
+    }
+
+    #[test]
+    fn collect_secret_requirements_includes_empty_secrets() {
+        let mut collection = Collection::new("Requirements");
+        collection
+            .root
+            .variables
+            .push(secret_variable("empty_token", ""));
+        collection
+            .root
+            .variables
+            .push(secret_variable("filled_token", "filled-secret"));
+
+        let entries = collect_secret_requirements(&collection);
+        let summary: Vec<(SecretScope, String, String)> = entries
+            .into_iter()
+            .map(|entry| (entry.key.scope, entry.key.name, entry.value))
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    SecretScope::Collection,
+                    String::from("empty_token"),
+                    String::new()
+                ),
+                (
+                    SecretScope::Collection,
+                    String::from("filled_token"),
+                    String::from("filled-secret")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_secret_requirements_skips_disabled_and_plain() {
+        let mut collection = Collection::new("FilteredRequirements");
+        collection
+            .root
+            .variables
+            .push(disabled_secret("disabled_empty", ""));
+        collection
+            .root
+            .variables
+            .push(disabled_secret("disabled_filled", "hidden"));
+        collection
+            .root
+            .variables
+            .push(Variable::new("plain", "visible"));
+        collection
+            .root
+            .variables
+            .push(secret_variable("required", ""));
+
+        let entries = collect_secret_requirements(&collection);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key.scope, SecretScope::Collection);
+        assert_eq!(entries[0].key.name, "required");
+        assert_eq!(entries[0].value, "");
+    }
+
+    #[test]
+    fn collect_secret_requirements_matches_entries_order_for_filled_secrets() {
+        let mut collection = Collection::new("Ordering");
+        collection
+            .root
+            .variables
+            .push(secret_variable("root_token", "root-value"));
+        collection.environments.push(Environment {
+            name: String::from("Dev"),
+            variables: vec![secret_variable("env_token", "env-value")],
+        });
+        collection.environments.push(Environment {
+            name: String::from("Prod"),
+            variables: vec![secret_variable("prod_token", "prod-value")],
+        });
+
+        let mut folder = Folder::new("Auth");
+        folder
+            .variables
+            .push(secret_variable("folder_token", "folder-value"));
+        let mut nested = Folder::new("Nested");
+        nested.id = Some(String::from("nested-id"));
+        nested
+            .variables
+            .push(secret_variable("nested_token", "nested-value"));
+        let mut request = Request::new(
+            "Login",
+            Method::new("POST"),
+            "https://api.example.test/login",
+        );
+        request.id = Some(String::from("login-id"));
+        request
+            .variables
+            .push(secret_variable("request_token", "request-value"));
+        request
+            .post_response_variables
+            .push(secret_variable("response_token", "response-value"));
+        nested.items.push(Item::Request(Box::new(request)));
+        folder.items.push(Item::Folder(Box::new(nested)));
+        collection.root.items.push(Item::Folder(Box::new(folder)));
+
+        let entries = collect_secret_entries(&collection);
+        let requirements = collect_secret_requirements(&collection);
+
+        let entry_summary: Vec<(SecretScope, String)> = entries
+            .into_iter()
+            .map(|entry| (entry.key.scope, entry.key.name))
+            .collect();
+        let requirement_summary: Vec<(SecretScope, String)> = requirements
+            .into_iter()
+            .map(|entry| (entry.key.scope, entry.key.name))
+            .collect();
+
+        assert_eq!(requirement_summary, entry_summary);
+        assert_eq!(requirement_summary.len(), 7);
     }
 
     #[test]

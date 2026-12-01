@@ -1511,6 +1511,7 @@ impl eframe::App for CottonApiApp {
         views::sidebar::render_sidebar_panel(ctx, palette, &mut self.state, &mut actions);
         self.render_workspace_body(ctx, palette, &mut actions);
         views::modals::render_all(ctx, palette, &mut self.state, &mut actions);
+        views::team_secrets::render_form(ctx, palette, &mut self.state);
         self.render_toast(ctx, palette);
 
         self.process_actions(ctx, actions);
@@ -1767,6 +1768,7 @@ mod tests {
                 views::sidebar::render_sidebar_panel(ctx, palette, &mut app.state, &mut actions);
                 app.render_workspace_body(ctx, palette, &mut actions);
                 views::modals::render_all(ctx, palette, &mut app.state, &mut actions);
+                views::team_secrets::render_form(ctx, palette, &mut app.state);
             });
         }
     }

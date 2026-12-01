@@ -1,5 +1,7 @@
 use crate::error::TeamResult;
-use crate::secrets::{LocalOverrides, SecretEntry, SecretKey, SecretScope, SecretStore};
+use crate::secrets::{
+    collect_secret_requirements, LocalOverrides, SecretKey, SecretScope, SecretStore,
+};
 use cottonapi_core::{Collection, Folder, Item, Variable};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +22,7 @@ pub fn resolve_collection(
     let mut missing = BTreeSet::new();
     let mut secret_values = BTreeMap::new();
 
-    for entry in collect_entries(collection) {
+    for entry in collect_secret_requirements(collection) {
         if !scope_is_active(&entry.key.scope, active_env) {
             continue;
         }
@@ -60,90 +62,6 @@ fn scope_is_active(scope: &SecretScope, active_env: Option<&str>) -> bool {
             active_env.is_some_and(|active| name.eq_ignore_ascii_case(active))
         }
         _ => true,
-    }
-}
-
-fn collect_entries(collection: &Collection) -> Vec<SecretEntry> {
-    let mut entries = Vec::new();
-
-    collect_variables(
-        &collection.root.variables,
-        &SecretScope::Collection,
-        &mut entries,
-    );
-
-    for environment in &collection.environments {
-        collect_variables(
-            &environment.variables,
-            &SecretScope::Environment(environment.name.clone()),
-            &mut entries,
-        );
-    }
-
-    collect_folder_entries(&collection.root, "", &mut entries);
-    collect_request_entries(&collection.root, "", &mut entries);
-
-    entries
-}
-
-fn collect_variables(variables: &[Variable], scope: &SecretScope, entries: &mut Vec<SecretEntry>) {
-    for variable in variables {
-        if !variable.enabled || !variable.secret {
-            continue;
-        }
-
-        entries.push(SecretEntry {
-            key: SecretKey {
-                scope: scope.clone(),
-                name: variable.name.clone(),
-            },
-            value: variable.value.clone(),
-        });
-    }
-}
-
-fn collect_folder_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
-    for item in &folder.items {
-        let Item::Folder(subfolder) = item else {
-            continue;
-        };
-
-        let path = join_path(parent_path, &subfolder.name);
-        let scope = SecretScope::Folder(locator(subfolder.id.as_deref(), &path));
-        collect_variables(&subfolder.variables, &scope, entries);
-        collect_folder_entries(subfolder, &path, entries);
-    }
-}
-
-fn collect_request_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
-    for item in &folder.items {
-        match item {
-            Item::Folder(subfolder) => {
-                let path = join_path(parent_path, &subfolder.name);
-                collect_request_entries(subfolder, &path, entries);
-            }
-            Item::Request(request) => {
-                let path = join_path(parent_path, &request.name);
-                let scope = SecretScope::Request(locator(request.id.as_deref(), &path));
-                collect_variables(&request.variables, &scope, entries);
-                collect_variables(&request.post_response_variables, &scope, entries);
-            }
-        }
-    }
-}
-
-fn join_path(parent_path: &str, name: &str) -> String {
-    if parent_path.is_empty() {
-        name.to_string()
-    } else {
-        format!("{parent_path}/{name}")
-    }
-}
-
-fn locator(id: Option<&str>, path: &str) -> String {
-    match id {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => path.to_string(),
     }
 }
 

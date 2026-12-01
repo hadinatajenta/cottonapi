@@ -547,6 +547,19 @@ fn render_collections_section(
                             actions.push(UiAction::ConvertToTeamCollection(col_idx));
                             ui.memory_mut(|m| m.close_popup());
                         }
+                        if popup_menu_item(
+                            ui,
+                            palette,
+                            icon::KEY,
+                            "Fill required secrets",
+                            None,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            crate::views::team_secrets::open_form(ui.ctx(), col_idx, state);
+                            ui.memory_mut(|m| m.close_popup());
+                        }
                         if has_source_path
                             && popup_menu_item(
                                 ui,
