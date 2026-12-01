@@ -581,6 +581,47 @@ fn render_collections_section(
                             ui.memory_mut(|m| m.close_popup());
                         }
                         if is_team_collection && has_source_path {
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::FILE_TEXT,
+                                "Generate CODEOWNERS",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                match crate::views::team_perms::generate_codeowners(
+                                    &state.collections[col_idx],
+                                ) {
+                                    Ok(path) => state.set_toast(
+                                        ToastTone::Success,
+                                        format!("CODEOWNERS written to {}", path.display()),
+                                    ),
+                                    Err(error) => {
+                                        state.set_toast(ToastTone::Error, error);
+                                    }
+                                }
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::COPY,
+                                "Copy branch protection guide",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                let guide =
+                                    cottonapi_team::perms::branch_protection_guidance().to_string();
+                                state.set_toast(ToastTone::Info, guide.clone());
+                                ui.ctx().copy_text(guide);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                        if is_team_collection && has_source_path {
                             ui.separator();
                             if popup_menu_item(
                                 ui,

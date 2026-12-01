@@ -8,13 +8,16 @@ use cottonapi_team::git::status::{read_status, RepoStatus};
 use cottonapi_team::git::sync::{
     fetch, is_offline_error, pull_updates, share_changes, undo_last_update, UndoConfirmation,
 };
+use cottonapi_team::git::{create_pull_request, propose_changes, utc_date_now, PullRequestOutcome};
 use cottonapi_team::layout::read_collection;
+use cottonapi_team::perms::Permission;
 use cottonapi_team::scanner::SecretFinding;
 use eframe::egui;
 
 use crate::state::{CollectionEntry, ToastTone, WorkspaceState};
 use crate::theme::Palette;
 use crate::ui_kit::{caption, field_label, icon, primary_button, secondary_button};
+use crate::views::team_perms::{EntryPermissions, ShareMode};
 
 const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 const FETCH_STALE_AFTER: Duration = Duration::from_secs(120);
@@ -42,6 +45,7 @@ struct ShareFormState {
     paths: Vec<String>,
     message: String,
     error: Option<String>,
+    mode: ShareMode,
 }
 
 #[derive(Clone, Default)]
@@ -314,12 +318,18 @@ pub fn open_share_form(ctx: &egui::Context, collection_idx: usize, state: &Works
         Err(error) => (Vec::new(), Some(guidance(&error))),
     };
 
+    let mode = match crate::views::team_perms::for_entry(entry) {
+        Some(permissions) => crate::views::team_perms::share_mode(entry, &permissions, &paths),
+        None => ShareMode::Direct,
+    };
+
     let form = ShareFormState {
         open: true,
         collection_idx,
         paths,
         message: String::new(),
         error,
+        mode,
     };
     ctx.data_mut(|data| data.insert_temp(share_form_id(), form));
 }
@@ -362,11 +372,7 @@ fn render_share_form(ctx: &egui::Context, palette: Palette, state: &mut Workspac
         .collapsible(false)
         .default_width(460.0)
         .show(ctx, |ui| {
-            caption(
-                ui,
-                palette,
-                "Commit and push these changes to the team collection.",
-            );
+            caption(ui, palette, share_mode_caption(form.mode));
             ui.add_space(8.0);
 
             if form.paths.is_empty() {
@@ -401,7 +407,8 @@ fn render_share_form(ctx: &egui::Context, palette: Palette, state: &mut Workspac
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, palette, icon::CHECK, "Share", true).clicked() {
+                let (label, is_enabled) = share_submit_label(form.mode);
+                if primary_button(ui, palette, icon::CHECK, label, is_enabled).clicked() {
                     is_share_requested = true;
                 }
                 if secondary_button(ui, palette, icon::X, "Cancel", true).clicked() {
@@ -432,6 +439,11 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
         return;
     };
 
+    if form.mode == ShareMode::Denied {
+        form.error = Some(String::from("Your role cannot share these changes"));
+        return;
+    }
+
     let runner = GitRunner::new(&path);
     let paths = match read_status(&runner) {
         Ok(status) => collect_share_paths(&status),
@@ -442,27 +454,50 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
         }
     };
 
-    if let Some(entry) = state.collections.get(form.collection_idx) {
-        if let Some(permissions) = crate::views::team_perms::for_entry(entry) {
-            if let Err(error) =
-                crate::views::team_perms::validate_share_paths(entry, &permissions, &paths)
-            {
-                form.error = Some(error);
-                return;
-            }
-
-            match crate::views::team_perms::scan_share_paths(entry, &paths) {
-                Ok(findings) if !findings.is_empty() => {
-                    form.error = Some(token_warning(&findings));
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) => {
+    let permissions = match state.collections.get(form.collection_idx) {
+        Some(entry) => match crate::views::team_perms::for_entry(entry) {
+            Some(permissions) => {
+                let validation = if form.mode == ShareMode::Propose {
+                    crate::views::team_perms::validate_paths_for(
+                        entry,
+                        &permissions,
+                        &paths,
+                        Permission::Propose,
+                    )
+                } else {
+                    crate::views::team_perms::validate_share_paths(entry, &permissions, &paths)
+                };
+                if let Err(error) = validation {
                     form.error = Some(error);
                     return;
                 }
+
+                match crate::views::team_perms::scan_share_paths(entry, &paths) {
+                    Ok(findings) if !findings.is_empty() => {
+                        form.error = Some(token_warning(&findings));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        form.error = Some(error);
+                        return;
+                    }
+                }
+
+                Some(permissions)
             }
-        }
+            None => None,
+        },
+        None => None,
+    };
+
+    if form.mode == ShareMode::Propose {
+        let Some(permissions) = permissions else {
+            form.error = Some(String::from("Team permissions are unavailable"));
+            return;
+        };
+        submit_proposal(form, state, &runner, &path, &paths, &permissions);
+        return;
     }
 
     match share_changes(&runner, &form.message, &paths) {
@@ -486,6 +521,103 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
         Err(error) => {
             form.error = Some(guidance(&error));
         }
+    }
+}
+
+fn submit_proposal(
+    form: &mut ShareFormState,
+    state: &mut WorkspaceState,
+    runner: &GitRunner,
+    repository: &Path,
+    paths: &[String],
+    permissions: &EntryPermissions,
+) {
+    let role = permissions.checker.role_for(&permissions.user);
+    let date = utc_date_now();
+    let report = match propose_changes(
+        runner,
+        &form.message,
+        paths,
+        &role,
+        &permissions.user,
+        &date,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            form.error = Some(guidance(&error));
+            return;
+        }
+    };
+
+    if !report.committed {
+        form.open = false;
+        form.error = None;
+        state.set_toast(ToastTone::Info, "No changes to propose");
+        return;
+    }
+
+    let pull_request = create_pull_request(
+        runner,
+        &report.branch,
+        "main",
+        "Team collection changes",
+        &form.message,
+    );
+
+    match read_collection(repository) {
+        Ok(collection) => {
+            if let Some(entry) = state.collections.get_mut(form.collection_idx) {
+                entry.collection = collection;
+            }
+        }
+        Err(error) => {
+            state.set_toast(
+                ToastTone::Error,
+                format!("Could not reload collection: {error}"),
+            );
+        }
+    }
+
+    match pull_request {
+        Ok(PullRequestOutcome::Created(url)) => {
+            form.open = false;
+            form.error = None;
+            state.set_toast(ToastTone::Success, format!("Pull request created: {url}"));
+        }
+        Ok(PullRequestOutcome::CompareUrl(url)) => {
+            form.open = false;
+            form.error = None;
+            state.set_toast(ToastTone::Success, format!("Open pull request: {url}"));
+        }
+        Ok(PullRequestOutcome::Unavailable(reason)) => {
+            form.open = false;
+            form.error = None;
+            state.set_toast(
+                ToastTone::Warning,
+                format!("Branch {} pushed. {reason}", report.branch),
+            );
+        }
+        Err(error) => {
+            form.error = Some(guidance(&error));
+        }
+    }
+
+    refresh_status(repository);
+}
+
+fn share_mode_caption(mode: ShareMode) -> &'static str {
+    match mode {
+        ShareMode::Direct => "Push directly to the team branch",
+        ShareMode::Propose => "Changes will be proposed on a branch and pull request",
+        ShareMode::Denied => "Your role cannot share these changes",
+    }
+}
+
+fn share_submit_label(mode: ShareMode) -> (&'static str, bool) {
+    match mode {
+        ShareMode::Direct => ("Share", true),
+        ShareMode::Propose => ("Propose changes", true),
+        ShareMode::Denied => ("Share", false),
     }
 }
 

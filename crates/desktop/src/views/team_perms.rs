@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use cottonapi_core::{Folder, Item};
 use cottonapi_team::git::runner::GitRunner;
@@ -17,6 +17,95 @@ const SHARE_SCAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub struct EntryPermissions {
     pub user: String,
     pub checker: PermissionChecker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShareMode {
+    #[default]
+    Direct,
+    Propose,
+    Denied,
+}
+
+pub fn share_mode(
+    _entry: &CollectionEntry,
+    permissions: &EntryPermissions,
+    paths: &[String],
+) -> ShareMode {
+    if paths.is_empty() {
+        return if permissions
+            .checker
+            .can(&permissions.user, Permission::Share, "")
+        {
+            ShareMode::Direct
+        } else {
+            ShareMode::Denied
+        };
+    }
+
+    if paths.iter().all(|path| {
+        permissions
+            .checker
+            .can(&permissions.user, Permission::Share, path)
+    }) {
+        return ShareMode::Direct;
+    }
+
+    if paths.iter().all(|path| {
+        permissions
+            .checker
+            .can(&permissions.user, Permission::Propose, path)
+    }) {
+        return ShareMode::Propose;
+    }
+
+    ShareMode::Denied
+}
+
+pub fn validate_paths_for(
+    _entry: &CollectionEntry,
+    permissions: &EntryPermissions,
+    paths: &[String],
+    permission: Permission,
+) -> Result<(), String> {
+    let role = permissions.checker.role_for(&permissions.user);
+
+    for path in paths {
+        if !permissions.checker.can(&permissions.user, permission, path) {
+            return Err(format!(
+                "role {role} cannot {} {path}",
+                permission_name(permission)
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+pub fn generate_codeowners(entry: &CollectionEntry) -> Result<PathBuf, String> {
+    let repository =
+        team_path(entry).ok_or_else(|| String::from("Team collection source folder not found"))?;
+    let config = load_team_config(repository).unwrap_or_default();
+    let checker = PermissionChecker::new(config).map_err(|error| error.to_string())?;
+    let path = repository.join(".github").join("CODEOWNERS");
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+
+    fs::write(&path, checker.codeowners_template())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+
+    Ok(path)
+}
+
+fn permission_name(permission: Permission) -> &'static str {
+    match permission {
+        Permission::Edit => "edit",
+        Permission::Share => "share",
+        Permission::Propose => "propose",
+        Permission::Manage => "manage",
+    }
 }
 
 pub fn current_user(repository: &Path) -> String {
@@ -92,14 +181,11 @@ pub fn folder_relative_path(root: &Folder, path: &[usize]) -> String {
 }
 
 pub fn validate_share_paths(
-    _entry: &CollectionEntry,
+    entry: &CollectionEntry,
     permissions: &EntryPermissions,
     paths: &[String],
 ) -> Result<(), String> {
-    permissions
-        .checker
-        .validate_edit(&permissions.user, paths)
-        .map_err(|error| error.to_string())
+    validate_paths_for(entry, permissions, paths, Permission::Share)
 }
 
 pub fn scan_share_paths(
@@ -156,7 +242,7 @@ mod tests {
     use std::path::PathBuf;
 
     use cottonapi_core::Collection;
-    use cottonapi_team::perms::{TeamConfig, TeamMember};
+    use cottonapi_team::perms::{RoleConfig, TeamConfig, TeamMember};
     use cottonapi_team::scanner::FindingKind;
 
     struct TempRepository {
@@ -261,6 +347,89 @@ mod tests {
             validate_share_paths(&entry, &permissions, &paths).expect_err("path must be rejected");
 
         assert!(error.contains("auth/login.req.json"));
+    }
+
+    #[test]
+    fn share_mode_direct_for_developer() {
+        let repository = TempRepository::new("share-mode-developer");
+        let config = TeamConfig {
+            members: vec![TeamMember {
+                name: String::from("sari"),
+                role: String::from("developer"),
+            }],
+            ..TeamConfig::default()
+        };
+        repository.write_config(&config);
+        let entry = repository.entry();
+        let permissions = for_entry_with_user(&entry, "sari").expect("permissions");
+
+        assert_eq!(
+            share_mode(&entry, &permissions, &[String::from("auth/login.req.json")]),
+            ShareMode::Direct
+        );
+    }
+
+    #[test]
+    fn share_mode_propose_for_qa_protected() {
+        let repository = TempRepository::new("share-mode-qa");
+        repository.write_config(&TeamConfig::default());
+        let entry = repository.entry();
+        let permissions = for_entry_with_user(&entry, "budi").expect("permissions");
+
+        assert_eq!(
+            share_mode(&entry, &permissions, &[String::from("auth/login.req.json")]),
+            ShareMode::Propose
+        );
+    }
+
+    #[test]
+    fn share_mode_propose_for_qa_unprotected_path() {
+        let repository = TempRepository::new("share-mode-qa-unprotected");
+        repository.write_config(&TeamConfig::default());
+        let entry = repository.entry();
+        let permissions = for_entry_with_user(&entry, "budi").expect("permissions");
+
+        assert_eq!(
+            share_mode(&entry, &permissions, &[String::from("orders/x.req.json")]),
+            ShareMode::Propose
+        );
+    }
+
+    #[test]
+    fn share_mode_denied_for_viewer_protected() {
+        let repository = TempRepository::new("share-mode-viewer");
+        let config = TeamConfig {
+            default_role: String::from("viewer"),
+            roles: std::collections::BTreeMap::from([(
+                String::from("viewer"),
+                RoleConfig {
+                    permissions: Vec::new(),
+                },
+            )]),
+            ..TeamConfig::default()
+        };
+        repository.write_config(&config);
+        let entry = repository.entry();
+        let permissions = for_entry_with_user(&entry, "budi").expect("permissions");
+
+        assert_eq!(
+            share_mode(&entry, &permissions, &[String::from("auth/login.req.json")]),
+            ShareMode::Denied
+        );
+    }
+
+    #[test]
+    fn generate_codeowners_writes_template() {
+        let repository = TempRepository::new("codeowners");
+        repository.write_config(&TeamConfig::default());
+        let entry = repository.entry();
+
+        let path = generate_codeowners(&entry).expect("generate CODEOWNERS");
+        let contents = fs::read_to_string(&path).expect("read CODEOWNERS");
+
+        assert_eq!(path, repository.path.join(".github").join("CODEOWNERS"));
+        assert!(contents.contains("# Generated by CottonAPI"));
+        assert!(contents.contains("/auth/**"));
     }
 
     #[test]
