@@ -5,6 +5,7 @@ pub mod modals;
 pub mod request_pane;
 pub mod response_pane;
 pub mod sidebar;
+pub mod team_convert;
 
 use std::path::PathBuf;
 
@@ -24,6 +25,7 @@ pub enum UiAction {
     ScanRepo(PathBuf),
     ExportCollectionHar(usize),
     ExportCollectionJson(usize),
+    ConvertToTeamCollection(usize),
     GenerateContract {
         collection_idx: usize,
         schema_paths: Vec<PathBuf>,

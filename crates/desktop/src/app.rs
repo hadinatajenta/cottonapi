@@ -501,6 +501,21 @@ impl CottonApiApp {
                         }
                     }
                 }
+                UiAction::ConvertToTeamCollection(col_idx) => {
+                    let converted = self
+                        .state
+                        .collections
+                        .get_mut(col_idx)
+                        .and_then(views::team_convert::pick_and_convert);
+                    match converted {
+                        Some(Ok(message)) => {
+                            self.state.set_toast(ToastTone::Success, message);
+                            let _ = save_workspace(&self.state, &default_workspace_path());
+                        }
+                        Some(Err(message)) => self.state.set_toast(ToastTone::Error, message),
+                        None => {}
+                    }
+                }
                 UiAction::GenerateContract {
                     collection_idx,
                     schema_paths,
@@ -1561,7 +1576,9 @@ fn find_request_tab_mut(state: &mut WorkspaceState, tab_id: u64) -> Option<&mut 
 }
 
 fn refresh_collection_source(kind: &str, path: &Path) -> Result<Collection, String> {
-    if kind == "repo_scan" {
+    if kind == "team" {
+        views::team_convert::refresh_team_collection(path)
+    } else if kind == "repo_scan" {
         cottonapi_discovery::discover(path)
             .map(|output| output.collection)
             .map_err(|error| error.to_string())

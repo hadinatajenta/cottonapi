@@ -534,6 +534,19 @@ fn render_collections_section(
                             actions.push(UiAction::ExportCollectionHar(col_idx));
                             ui.memory_mut(|m| m.close_popup());
                         }
+                        if popup_menu_item(
+                            ui,
+                            palette,
+                            icon::USERS,
+                            "Convert to Team Collection",
+                            None,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ConvertToTeamCollection(col_idx));
+                            ui.memory_mut(|m| m.close_popup());
+                        }
                         if has_source_path
                             && popup_menu_item(
                                 ui,

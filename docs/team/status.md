@@ -13,7 +13,7 @@ Fase 0 — Fondasi (mulai 2026-12-01)
 | 0-3 | layout tulis Collection → folder | DONE |
 | 0-4 | layout baca folder → Collection | DONE |
 | 0-5 | round-trip, determinisme, path traversal | DONE |
-| 0-6 | Convert to Team Collection | TODO |
+| 0-6 | Convert to Team Collection | DONE |
 
 ## Selesai
 

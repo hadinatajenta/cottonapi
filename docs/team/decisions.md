@@ -16,6 +16,20 @@ Format: konteks, opsi, pilihan, alasan. Prioritas: keamanan data dan secret, kom
 - Pilihan: crate `ulid` 1.2 dengan feature default.
 - Alasan: format ULID sesuai plan, sumber tersedia offline, tidak menulis kriptografi sendiri.
 
+## D-008: Binding Fase 0 memakai `source_path` dan `source_kind`
+
+- Konteks: plan menyebut `CollectionEntry.team: Option<TeamBinding>`, tetapi Fase 0 belum membutuhkan remote/branch dan aturan melarang menambah `state.rs`.
+- Opsi: (a) menambah `TeamBinding` sekarang, (b) memakai `source_path` + `source_kind = "team"`, (c) menyimpan binding di file terpisah.
+- Pilihan: `source_path` menunjuk folder repo, `source_kind = "team"`.
+- Alasan: tidak mengubah format workspace, kompatibel mundur, dan Phase 2 dapat menambahkan `TeamBinding` dengan `#[serde(default)]` saat remote/branch benar-benar dipakai.
+
+## D-009: Kegagalan `git init` tidak membatalkan konversi
+
+- Konteks: layout sudah tertulis sebelum `git init`; bila Git tidak terpasang, mengembalikan error akan membuat folder target non-kosong dan tidak bisa dikonversi ulang.
+- Opsi: (a) rollback layout dan gagal, (b) anggap konversi gagal tetapi biarkan file, (c) sukses dengan status Git gagal.
+- Pilihan: sukses dengan `GitInit::Failed(message)`.
+- Alasan: data collection tidak hilang, binding tetap berguna, dan UI Fase 2 dapat menampilkan panduan setup Git.
+
 ## D-007: Nama file environment memakai prefiks urutan
 
 - Konteks: urutan `Collection.environments` harus bertahan setelah round-trip, sedangkan membaca ulang direktori bergantung urutan nama file.

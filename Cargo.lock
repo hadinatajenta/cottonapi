@@ -773,6 +773,7 @@ dependencies = [
  "cottonapi-discovery",
  "cottonapi-engine",
  "cottonapi-import",
+ "cottonapi-team",
  "eframe",
  "egui-phosphor",
  "image",
