@@ -18,9 +18,10 @@ Fase 3 — Konflik (mulai 2026-12-01). Fase 0, 1, dan 2 LULUS.
 
 | Tugas | Judul | Status |
 |---|---|---|
-| 3-1 | `merge.rs` 3 arah per field + kasus modify/delete, add/add | TODO |
-| 3-2 | Property test determinisme/idempotensi + resume merge | TODO |
-| 3-3 | Conflict Resolver UI + lanjutkan merge terputus | TODO |
+| 3-1 | `merge.rs` 3 arah per field + kasus modify/delete, add/add | DONE |
+| 3-2 | Property test determinisme/idempotensi + resume merge | DONE |
+| 3-3 | API resolusi konflik (ours/theirs/both/custom) | TODO |
+| 3-4 | Conflict Resolver UI + tulis balik layout + resume | TODO |
 
 ## Tugas Fase 1
 
