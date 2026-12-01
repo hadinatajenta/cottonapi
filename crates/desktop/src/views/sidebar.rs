@@ -210,6 +210,8 @@ fn render_collections_section(
     state: &mut WorkspaceState,
     actions: &mut Vec<UiAction>,
 ) {
+    crate::views::team_git::register_all(&state.collections);
+
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Collections")
@@ -287,11 +289,14 @@ fn render_collections_section(
                 let total_reqs = state.collections[col_idx].collection.request_count();
                 let col_source_path = state.collections[col_idx].source_path.clone();
                 let has_source_path = col_source_path.is_some();
+                let is_team_collection = state.collections[col_idx].source_kind == "team";
                 let nodes = filter_folder(&state.collections[col_idx].collection.root, &query, &[]);
 
                 if !query.trim().is_empty() && nodes.is_empty() {
                     continue;
                 }
+
+                let team_badge = crate::views::team_git::badge_for(&state.collections[col_idx]);
 
                 let header_id = ui.make_persistent_id(("col_tree", &col_id));
                 let mut collapsing =
@@ -348,7 +353,8 @@ fn render_collections_section(
                                     .size(14.0)
                                     .color(palette.accent),
                             );
-                            let pill_reserve = 34.0;
+                            let badge_reserve = if team_badge.is_some() { 30.0 } else { 0.0 };
+                            let pill_reserve = 34.0 + badge_reserve;
                             let label_w = (ui.available_width() - pill_reserve).max(40.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(label_w, 20.0),
@@ -366,6 +372,14 @@ fn render_collections_section(
                                     );
                                 },
                             );
+                            if let Some(badge) = team_badge.as_deref() {
+                                let color = if matches!(badge, "⚠" | "⊘" | "!") {
+                                    palette.warning
+                                } else {
+                                    palette.text_muted
+                                };
+                                ui.label(RichText::new(badge).size(10.5).color(color));
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -559,6 +573,48 @@ fn render_collections_section(
                         {
                             crate::views::team_secrets::open_form(ui.ctx(), col_idx, state);
                             ui.memory_mut(|m| m.close_popup());
+                        }
+                        if is_team_collection && has_source_path {
+                            ui.separator();
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::CLOUD_ARROW_DOWN,
+                                "Get updates",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                crate::views::team_git::pull_now(state, col_idx);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::CLOUD_ARROW_UP,
+                                "Share changes",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                crate::views::team_git::open_share_form(ui.ctx(), col_idx, state);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::ARROW_COUNTER_CLOCKWISE,
+                                "Undo last update",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                crate::views::team_git::open_undo_confirm(ui.ctx(), col_idx, state);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
                         if has_source_path
                             && popup_menu_item(

@@ -98,41 +98,40 @@ pub fn share_changes(
 ) -> Result<ShareReport, GitError> {
     let validated_paths = validate_paths(paths)?;
 
-    let mut add_args: Vec<&str> = Vec::with_capacity(validated_paths.len() + 2);
-    add_args.push("add");
-    add_args.push("--");
-    add_args.extend(validated_paths.iter().map(String::as_str));
-    runner.run_checked(&add_args)?;
+    if !validated_paths.is_empty() {
+        let mut add_args: Vec<&str> = Vec::with_capacity(validated_paths.len() + 2);
+        add_args.push("add");
+        add_args.push("--");
+        add_args.extend(validated_paths.iter().map(String::as_str));
+        runner.run_checked(&add_args)?;
+    }
 
-    match runner.run_checked(&["diff", "--cached", "--quiet", "--"]) {
-        Ok(_) => {
+    let has_staged_changes = match runner.run_checked(&["diff", "--cached", "--quiet", "--"]) {
+        Ok(_) => false,
+        Err(error) if error.code == Some(1) => true,
+        Err(error) => return Err(error),
+    };
+
+    if has_staged_changes {
+        let commit_message = normalize_commit_message(message);
+        runner.run_checked(&["commit", "-m", &commit_message])?;
+    } else {
+        let status = read_status(runner)?;
+        if status.ahead == 0 {
             return Ok(ShareReport {
                 committed: false,
                 commit: None,
                 pushed: false,
                 retried: false,
-            })
+            });
         }
-        Err(error) if error.code == Some(1) => {}
-        Err(error) => return Err(error),
     }
 
-    let commit_message = normalize_commit_message(message);
-    runner.run_checked(&["commit", "-m", &commit_message])?;
-
-    let retried = match runner.run_checked(&["push"]) {
-        Ok(_) => false,
-        Err(error) if error.kind == GitErrorKind::Rejected => {
-            retry_push_after_rebase(runner)?;
-            true
-        }
-        Err(error) => return Err(error),
-    };
-
+    let retried = push_with_retry(runner)?;
     let commit = runner.run_checked(&["rev-parse", "HEAD"])?;
 
     Ok(ShareReport {
-        committed: true,
+        committed: has_staged_changes,
         commit: Some(commit),
         pushed: true,
         retried,
@@ -147,6 +146,17 @@ pub fn latest_backup_tag(runner: &GitRunner) -> Result<Option<String>, GitError>
 
 pub fn is_offline_error(error: &GitError) -> bool {
     error.kind == GitErrorKind::Offline
+}
+
+fn push_with_retry(runner: &GitRunner) -> Result<bool, GitError> {
+    match runner.run_checked(&["push"]) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind == GitErrorKind::Rejected => {
+            retry_push_after_rebase(runner)?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn retry_push_after_rebase(runner: &GitRunner) -> Result<(), GitError> {
@@ -222,10 +232,6 @@ fn validate_paths(paths: &[String]) -> Result<Vec<String>, GitError> {
         }
 
         validated_paths.push(String::from(trimmed));
-    }
-
-    if validated_paths.is_empty() {
-        return Err(other_error("no paths provided"));
     }
 
     Ok(validated_paths)
@@ -650,11 +656,79 @@ mod tests {
     }
 
     #[test]
+    fn empty_paths_push_pending_commits() {
+        let fixture = SyncFixture::new("pending-push");
+        fixture.second().write("pending.req.json", "{}\n");
+        let head = fixture.second().commit_all("local pending");
+
+        let report = share_changes(fixture.second().runner(), "ignored", &[]).unwrap();
+
+        assert!(!report.committed);
+        assert_eq!(report.commit.as_deref(), Some(head.as_str()));
+        assert!(report.pushed);
+        assert!(!report.retried);
+
+        let remote_files = git(fixture.remote_path(), &["ls-tree", "--name-only", "main"]);
+        assert!(remote_files.contains("pending.req.json"));
+    }
+
+    #[test]
+    fn offline_commit_pushes_after_remote_recovers() {
+        let fixture = SyncFixture::new("offline-queue");
+        let remote_url = fixture.remote_path().to_string_lossy().into_owned();
+        fixture
+            .second()
+            .runner()
+            .run_checked(&[
+                "remote",
+                "set-url",
+                "origin",
+                "https://127.0.0.1:1/repo.git",
+            ])
+            .unwrap();
+
+        fixture.second().write("queued.req.json", "{}\n");
+        let error = share_changes(
+            fixture.second().runner(),
+            "queued change",
+            &[String::from("queued.req.json")],
+        )
+        .unwrap_err();
+        assert!(is_offline_error(&error), "unexpected error: {error:?}");
+
+        fixture
+            .second()
+            .runner()
+            .run_checked(&["remote", "set-url", "origin", &remote_url])
+            .unwrap();
+
+        let report = share_changes(fixture.second().runner(), "queued change", &[]).unwrap();
+
+        assert!(!report.committed);
+        assert!(report.pushed);
+        assert!(report.commit.is_some());
+
+        let remote_files = git(fixture.remote_path(), &["ls-tree", "--name-only", "main"]);
+        assert!(remote_files.contains("queued.req.json"));
+    }
+
+    #[test]
+    fn share_with_no_changes_and_no_ahead_is_noop() {
+        let fixture = SyncFixture::new("noop");
+
+        let report = share_changes(fixture.second().runner(), "nothing", &[]).unwrap();
+
+        assert!(!report.committed);
+        assert!(report.commit.is_none());
+        assert!(!report.pushed);
+        assert!(!report.retried);
+    }
+
+    #[test]
     fn share_rejects_unsafe_paths() {
         let fixture = SyncFixture::new("unsafe-paths");
         let runner = fixture.second().runner();
 
-        assert!(share_changes(runner, "unsafe", &[]).is_err());
         assert!(share_changes(runner, "unsafe", &[String::from("   ")]).is_err());
         assert!(share_changes(runner, "unsafe", &[String::from("/etc/passwd")]).is_err());
         assert!(share_changes(runner, "unsafe", &[String::from("../escape.req.json")]).is_err());
