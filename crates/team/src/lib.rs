@@ -1,5 +1,6 @@
 pub mod convert;
 pub mod error;
+pub mod git;
 pub mod id;
 pub mod layout;
 pub mod resolve;
