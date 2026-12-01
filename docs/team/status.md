@@ -2,7 +2,25 @@
 
 ## Fase aktif
 
-Fase 2 — Git sync (mulai 2026-12-01). Fase 0 dan 1 LULUS.
+Fase 3 — Konflik (mulai 2026-12-01). Fase 0, 1, dan 2 LULUS.
+
+## Tugas Fase 2
+
+| Tugas | Judul | Status |
+|---|---|---|
+| 2-1 | `git/runner.rs` pembungkus aman | DONE |
+| 2-2 | `git/status.rs` status + ahead/behind | DONE |
+| 2-3 | `git/sync.rs` fetch/pull/undo/share | DONE |
+| 2-4 | UI status, Get updates, Share, Undo, fetch latar | DONE |
+| 2-5 | Antrian push offline | DONE |
+
+## Tugas Fase 3
+
+| Tugas | Judul | Status |
+|---|---|---|
+| 3-1 | `merge.rs` 3 arah per field + kasus modify/delete, add/add | TODO |
+| 3-2 | Property test determinisme/idempotensi + resume merge | TODO |
+| 3-3 | Conflict Resolver UI + lanjutkan merge terputus | TODO |
 
 ## Tugas Fase 1
 
@@ -19,6 +37,7 @@ Fase 2 — Git sync (mulai 2026-12-01). Fase 0 dan 1 LULUS.
 
 - Fase 0: 6 tugas (0-1 … 0-6), gate lulus, commit `906ac21`, tag `team-phase-0`.
 - Fase 1: 6 tugas (1-1 … 1-6), gate lulus, tag `team-phase-1`.
+- Fase 2: 5 tugas (2-1 … 2-5), gate lulus dengan DEFERRED file watcher, tag `team-phase-2`.
 
 ## Riwayat gate
 
@@ -26,6 +45,11 @@ Fase 2 — Git sync (mulai 2026-12-01). Fase 0 dan 1 LULUS.
 |---|---|---|---|
 | 0 | LULUS (risiko secret dijadwalkan Fase 1) | `team-phase-0` | `docs/team/gates/phase-0.md` |
 | 1 | LULUS | `team-phase-1` | `docs/team/gates/phase-1.md` |
+| 2 | LULUS (DEFERRED: file watcher/banner) | `team-phase-2` | `docs/team/gates/phase-2.md` |
+
+## DEFERRED
+
+- Fase 2 item 11: file watcher + banner "Request diperbarui. Muat ulang?". Alasan: dependency `notify`, penanda stale per tab, dan penggabungan path tab; tidak termasuk kriteria gate. Lihat D-013.
 
 ## Blocker
 

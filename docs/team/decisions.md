@@ -16,6 +16,27 @@ Format: konteks, opsi, pilihan, alasan. Prioritas: keamanan data dan secret, kom
 - Pilihan: crate `ulid` 1.2 dengan feature default.
 - Alasan: format ULID sesuai plan, sumber tersedia offline, tidak menulis kriptografi sendiri.
 
+## D-013: File watcher dan banner tab ditunda
+
+- Konteks: item 11 Fase 2 membutuhkan dependency `notify`, penanda stale di tab, dan penyesuaian path tab setelah pull; kriteria gate Fase 2 tidak menyebutnya.
+- Opsi: (a) implementasi penuh sekarang, (b) menunda setelah Fase 4, (c) menggantinya dengan reload manual.
+- Pilihan: DEFERRED; Get updates memuat ulang collection dari disk dan badge menunjukkan selisih remote.
+- Alasan: fokus gate pada integritas Git dan secret; menghindari perubahan besar di `state.rs`/tab yang berisiko sebelum alur inti stabil. Dicatat di `status.md` dan `FINAL_REPORT.md`.
+
+## D-014: Antrian push offline = commit lokal yang belum ter-push
+
+- Konteks: push offline gagal setelah commit lokal; Share berikutnya tidak punya perubahan staged.
+- Opsi: (a) file antrian terpisah, (b) memakai commit lokal + ahead sebagai antrian, (c) membatalkan commit saat offline.
+- Pilihan: commit lokal menjadi antrian; `share_changes` dengan paths kosong akan push commit yang ahead, dengan retry rebase bila ditolak.
+- Alasan: Git sudah menyimpan antrian secara durable, tidak ada format baru, dan UI menampilkan jumlah `↑` serta badge offline.
+
+## D-015: Registry status Git di modul view, bukan state global
+
+- Konteks: status Git perlu dibaca UI dan thread fetch, sedangkan aturan melarang menambah `state.rs`.
+- Opsi: (a) field di `WorkspaceState`, (b) field di `CottonApiApp`, (c) registry statis di modul `views/team_git.rs`.
+- Pilihan: `OnceLock<Mutex<BTreeMap<PathBuf, CachedGit>>>` di modul view, key path repo; entry didaftarkan setiap render sidebar dan dibersihkan bila collection hilang.
+- Alasan: isolasi logika baru, tidak mengubah format workspace, dan thread latar bisa mengakses cache tanpa menyentuh UI state.
+
 ## D-010: Urutan efektif resolusi variabel
 
 - Konteks: plan menulis urutan `local override → secret → env aktif → collection → folder → request`. Engine yang ada sudah menetapkan `request > folder > collection > environment`; membalik urutan itu akan merusak kompatibilitas dan membuat variabel request kalah dari variabel collection.
