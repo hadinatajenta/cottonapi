@@ -1,0 +1,452 @@
+use cottonapi_core::{Collection, Folder, Item, Variable};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SecretScope {
+    Collection,
+    Environment(String),
+    Folder(String),
+    Request(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SecretKey {
+    pub scope: SecretScope,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretEntry {
+    pub key: SecretKey,
+    pub value: String,
+}
+
+pub fn collect_secret_entries(collection: &Collection) -> Vec<SecretEntry> {
+    let mut entries = Vec::new();
+
+    collect_variables(
+        &collection.root.variables,
+        &SecretScope::Collection,
+        &mut entries,
+    );
+
+    for environment in &collection.environments {
+        collect_variables(
+            &environment.variables,
+            &SecretScope::Environment(environment.name.clone()),
+            &mut entries,
+        );
+    }
+
+    collect_folder_entries(&collection.root, "", &mut entries);
+    collect_request_entries(&collection.root, "", &mut entries);
+
+    entries
+}
+
+pub fn redact_secret_values(collection: &Collection) -> Collection {
+    let mut redacted = collection.clone();
+    redact_folder(&mut redacted.root);
+
+    for environment in &mut redacted.environments {
+        redact_variables(&mut environment.variables);
+    }
+
+    redacted
+}
+
+pub fn is_secret_value(variable: &Variable) -> bool {
+    variable.secret && !variable.value.is_empty()
+}
+
+fn collect_variables(variables: &[Variable], scope: &SecretScope, entries: &mut Vec<SecretEntry>) {
+    for variable in variables {
+        if !variable.enabled || !is_secret_value(variable) {
+            continue;
+        }
+
+        entries.push(SecretEntry {
+            key: SecretKey {
+                scope: scope.clone(),
+                name: variable.name.clone(),
+            },
+            value: variable.value.clone(),
+        });
+    }
+}
+
+fn collect_folder_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
+    for item in &folder.items {
+        let Item::Folder(subfolder) = item else {
+            continue;
+        };
+
+        let path = join_path(parent_path, &subfolder.name);
+        let scope = SecretScope::Folder(locator(subfolder.id.as_deref(), &path));
+        collect_variables(&subfolder.variables, &scope, entries);
+        collect_folder_entries(subfolder, &path, entries);
+    }
+}
+
+fn collect_request_entries(folder: &Folder, parent_path: &str, entries: &mut Vec<SecretEntry>) {
+    for item in &folder.items {
+        match item {
+            Item::Folder(subfolder) => {
+                let path = join_path(parent_path, &subfolder.name);
+                collect_request_entries(subfolder, &path, entries);
+            }
+            Item::Request(request) => {
+                let path = join_path(parent_path, &request.name);
+                let scope = SecretScope::Request(locator(request.id.as_deref(), &path));
+                collect_variables(&request.variables, &scope, entries);
+                collect_variables(&request.post_response_variables, &scope, entries);
+            }
+        }
+    }
+}
+
+fn redact_folder(folder: &mut Folder) {
+    redact_variables(&mut folder.variables);
+
+    for item in &mut folder.items {
+        match item {
+            Item::Folder(subfolder) => redact_folder(subfolder),
+            Item::Request(request) => {
+                redact_variables(&mut request.variables);
+                redact_variables(&mut request.post_response_variables);
+            }
+        }
+    }
+}
+
+fn redact_variables(variables: &mut [Variable]) {
+    for variable in variables {
+        if variable.secret {
+            variable.value = String::new();
+        }
+    }
+}
+
+fn join_path(parent_path: &str, name: &str) -> String {
+    if parent_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent_path}/{name}")
+    }
+}
+
+fn locator(id: Option<&str>, path: &str) -> String {
+    match id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cottonapi_core::{Environment, Method, Request};
+
+    fn secret_variable(name: &str, value: &str) -> Variable {
+        Variable {
+            name: name.to_string(),
+            value: value.to_string(),
+            enabled: true,
+            expression: false,
+            secret: true,
+        }
+    }
+
+    fn disabled_secret(name: &str, value: &str) -> Variable {
+        Variable {
+            enabled: false,
+            ..secret_variable(name, value)
+        }
+    }
+
+    fn assert_variable(variable: &Variable, name: &str, value: &str, secret: bool) {
+        assert_eq!(variable.name, name);
+        assert_eq!(variable.value, value);
+        assert_eq!(variable.secret, secret);
+    }
+
+    #[test]
+    fn collect_secret_entries_covers_all_scopes() {
+        let mut collection = Collection::new("Secrets");
+        collection
+            .root
+            .variables
+            .push(secret_variable("root_token", "root-secret"));
+        collection.environments.push(Environment {
+            name: String::from("Dev"),
+            variables: vec![secret_variable("env_token", "env-secret")],
+        });
+
+        let mut folder = Folder::new("Auth");
+        folder
+            .variables
+            .push(secret_variable("folder_token", "folder-secret"));
+        let mut request = Request::new(
+            "Login",
+            Method::new("POST"),
+            "https://api.example.test/login",
+        );
+        request
+            .variables
+            .push(secret_variable("request_token", "request-secret"));
+        folder.items.push(Item::Request(Box::new(request)));
+        collection.root.items.push(Item::Folder(Box::new(folder)));
+
+        let entries = collect_secret_entries(&collection);
+        let summary: Vec<(SecretScope, String, String)> = entries
+            .into_iter()
+            .map(|entry| (entry.key.scope, entry.key.name, entry.value))
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    SecretScope::Collection,
+                    String::from("root_token"),
+                    String::from("root-secret")
+                ),
+                (
+                    SecretScope::Environment(String::from("Dev")),
+                    String::from("env_token"),
+                    String::from("env-secret")
+                ),
+                (
+                    SecretScope::Folder(String::from("Auth")),
+                    String::from("folder_token"),
+                    String::from("folder-secret")
+                ),
+                (
+                    SecretScope::Request(String::from("Auth/Login")),
+                    String::from("request_token"),
+                    String::from("request-secret")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_secret_entries_skips_empty_disabled_and_plain() {
+        let mut collection = Collection::new("Filtered");
+        collection.root.variables.push(secret_variable("empty", ""));
+        collection
+            .root
+            .variables
+            .push(disabled_secret("disabled", "hidden"));
+        collection
+            .root
+            .variables
+            .push(Variable::new("plain", "visible"));
+        collection
+            .root
+            .variables
+            .push(secret_variable("kept", "kept-value"));
+
+        let entries = collect_secret_entries(&collection);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key.scope, SecretScope::Collection);
+        assert_eq!(entries[0].key.name, "kept");
+        assert_eq!(entries[0].value, "kept-value");
+    }
+
+    #[test]
+    fn collect_secret_entries_uses_ids_and_falls_back_to_paths() {
+        let mut collection = Collection::new("Locators");
+
+        let mut identified = Folder::new("Identified");
+        identified.id = Some(String::from("folder-id"));
+        identified
+            .variables
+            .push(secret_variable("identified_folder", "identified-folder"));
+        let mut identified_request = Request::new(
+            "Identified",
+            Method::new("GET"),
+            "https://api.example.test/identified",
+        );
+        identified_request.id = Some(String::from("request-id"));
+        identified_request
+            .variables
+            .push(secret_variable("identified_request", "identified-request"));
+        identified
+            .items
+            .push(Item::Request(Box::new(identified_request)));
+
+        let mut anonymous = Folder::new("Auth");
+        anonymous
+            .variables
+            .push(secret_variable("anonymous_folder", "anonymous-folder"));
+        let mut anonymous_request = Request::new(
+            "Login",
+            Method::new("GET"),
+            "https://api.example.test/login",
+        );
+        anonymous_request
+            .variables
+            .push(secret_variable("anonymous_request", "anonymous-request"));
+        anonymous
+            .items
+            .push(Item::Request(Box::new(anonymous_request)));
+
+        let mut empty_id = Folder::new("Empty");
+        empty_id.id = Some(String::new());
+        empty_id
+            .variables
+            .push(secret_variable("empty_id_folder", "empty-id-folder"));
+        let mut empty_id_request =
+            Request::new("Ping", Method::new("GET"), "https://api.example.test/ping");
+        empty_id_request.id = Some(String::new());
+        empty_id_request
+            .variables
+            .push(secret_variable("empty_id_request", "empty-id-request"));
+        empty_id
+            .items
+            .push(Item::Request(Box::new(empty_id_request)));
+
+        collection
+            .root
+            .items
+            .push(Item::Folder(Box::new(identified)));
+        collection
+            .root
+            .items
+            .push(Item::Folder(Box::new(anonymous)));
+        collection.root.items.push(Item::Folder(Box::new(empty_id)));
+
+        let scopes: Vec<SecretScope> = collect_secret_entries(&collection)
+            .into_iter()
+            .map(|entry| entry.key.scope)
+            .collect();
+
+        assert_eq!(
+            scopes,
+            vec![
+                SecretScope::Folder(String::from("folder-id")),
+                SecretScope::Folder(String::from("Auth")),
+                SecretScope::Folder(String::from("Empty")),
+                SecretScope::Request(String::from("request-id")),
+                SecretScope::Request(String::from("Auth/Login")),
+                SecretScope::Request(String::from("Empty/Ping")),
+            ]
+        );
+    }
+
+    #[test]
+    fn redact_secret_values_clears_only_secret_values() {
+        let mut collection = Collection::new("Redact");
+        collection
+            .root
+            .variables
+            .push(secret_variable("root_secret", "root-value"));
+        collection
+            .root
+            .variables
+            .push(Variable::new("root_plain", "root-plain"));
+
+        collection.environments.push(Environment {
+            name: String::from("Dev"),
+            variables: vec![
+                secret_variable("env_secret", "env-value"),
+                disabled_secret("env_disabled", "env-disabled"),
+                Variable::new("env_plain", "env-plain"),
+            ],
+        });
+
+        let mut folder = Folder::new("Auth");
+        folder
+            .variables
+            .push(secret_variable("folder_secret", "folder-value"));
+        folder
+            .variables
+            .push(Variable::new("folder_plain", "folder-plain"));
+
+        let mut request = Request::new(
+            "Login",
+            Method::new("GET"),
+            "https://api.example.test/login",
+        );
+        request
+            .variables
+            .push(secret_variable("request_secret", "request-value"));
+        request
+            .variables
+            .push(Variable::new("request_plain", "request-plain"));
+        request
+            .post_response_variables
+            .push(secret_variable("response_secret", "response-value"));
+        folder.items.push(Item::Request(Box::new(request)));
+        collection.root.items.push(Item::Folder(Box::new(folder)));
+
+        let redacted = redact_secret_values(&collection);
+
+        assert_variable(&redacted.root.variables[0], "root_secret", "", true);
+        assert_variable(
+            &redacted.root.variables[1],
+            "root_plain",
+            "root-plain",
+            false,
+        );
+
+        let redacted_environment = &redacted.environments[0];
+        assert_variable(&redacted_environment.variables[0], "env_secret", "", true);
+        assert_variable(&redacted_environment.variables[1], "env_disabled", "", true);
+        assert_variable(
+            &redacted_environment.variables[2],
+            "env_plain",
+            "env-plain",
+            false,
+        );
+
+        let Item::Folder(redacted_folder) = &redacted.root.items[0] else {
+            panic!("expected folder");
+        };
+        assert_variable(&redacted_folder.variables[0], "folder_secret", "", true);
+        assert_variable(
+            &redacted_folder.variables[1],
+            "folder_plain",
+            "folder-plain",
+            false,
+        );
+
+        let Item::Request(redacted_request) = &redacted_folder.items[0] else {
+            panic!("expected request");
+        };
+        assert_variable(&redacted_request.variables[0], "request_secret", "", true);
+        assert_variable(
+            &redacted_request.variables[1],
+            "request_plain",
+            "request-plain",
+            false,
+        );
+        assert_variable(
+            &redacted_request.post_response_variables[0],
+            "response_secret",
+            "",
+            true,
+        );
+
+        assert_variable(
+            &collection.root.variables[0],
+            "root_secret",
+            "root-value",
+            true,
+        );
+        assert_variable(
+            &collection.environments[0].variables[0],
+            "env_secret",
+            "env-value",
+            true,
+        );
+        assert_variable(
+            &collection.environments[0].variables[1],
+            "env_disabled",
+            "env-disabled",
+            true,
+        );
+    }
+}

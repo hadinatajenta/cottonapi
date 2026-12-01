@@ -2,6 +2,7 @@ use cottonapi_core::{Body, Collection, Folder, Item};
 use cottonapi_import::{import_path, parse_curl};
 use cottonapi_team::layout::{read_collection, write_collection};
 use cottonapi_team::new_id;
+use cottonapi_team::secrets::redact_secret_values;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -47,7 +48,11 @@ fn assert_round_trip(mut collection: Collection, label: &str) {
 
     write_collection(&mut collection, first.path()).expect("write collection");
     let mut read = read_collection(first.path()).expect("read collection");
-    assert_eq!(read, collection, "round trip mismatch for {label}");
+    assert_eq!(
+        read,
+        redact_secret_values(&collection),
+        "round trip mismatch for {label}"
+    );
 
     write_collection(&mut read, second.path()).expect("rewrite collection");
     assert_eq!(

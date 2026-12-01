@@ -2,6 +2,7 @@ use super::{invalid_path, io_error, CollectionManifest, WriteReport, LAYOUT_VERS
 use crate::error::{TeamError, TeamResult};
 use crate::id::ensure_id;
 use crate::layout::slug::slugify;
+use crate::secrets::redact_secret_values;
 use cottonapi_core::{Collection, Folder, Item};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -15,23 +16,24 @@ pub fn write_collection(collection: &mut Collection, target: &Path) -> TeamResul
     prepare_target(target)?;
 
     let root_id = prepare_collection(collection);
+    let redacted = redact_secret_values(collection);
 
     let manifest = CollectionManifest {
-        format_version: collection.format_version,
+        format_version: redacted.format_version,
         id: root_id,
-        name: collection.name.clone(),
-        version: collection.version.clone(),
+        name: redacted.name.clone(),
+        version: redacted.version.clone(),
     };
     write_json(&target.join("cotton.json"), &manifest)?;
 
-    let root_metadata = folder_metadata(&collection.root);
+    let root_metadata = folder_metadata(&redacted.root);
     write_json(&target.join("folder.json"), &root_metadata)?;
 
     write_text(&target.join(".gitignore"), ".cottonapi/\n")?;
     write_text(&target.join(".gitattributes"), "*.json text eol=lf\n")?;
 
     let mut report = WriteReport::default();
-    write_environments(collection, target, &mut report)?;
+    write_environments(&redacted, target, &mut report)?;
 
     let mut root_folder_names: BTreeSet<String> = RESERVED_ROOT_DIRECTORIES
         .iter()
@@ -39,7 +41,7 @@ pub fn write_collection(collection: &mut Collection, target: &Path) -> TeamResul
         .collect();
     let mut root_request_names = BTreeSet::new();
     write_items(
-        &collection.root,
+        &redacted.root,
         target,
         &mut root_folder_names,
         &mut root_request_names,

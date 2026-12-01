@@ -871,6 +871,162 @@ fn read_missing_environments_directory_yields_empty_list() {
     assert!(read.environments.is_empty());
 }
 
+const SECRET_VALUE: &str = "super-secret-token-value";
+const PLAIN_VALUE: &str = "visible-plain-value";
+
+fn secret_variable(name: &str, value: &str) -> Variable {
+    Variable {
+        name: name.to_string(),
+        value: value.to_string(),
+        enabled: true,
+        expression: false,
+        secret: true,
+    }
+}
+
+fn secret_collection() -> Collection {
+    let mut collection = Collection::new("Secrets");
+    collection
+        .root
+        .variables
+        .push(secret_variable("root_token", SECRET_VALUE));
+    collection
+        .root
+        .variables
+        .push(Variable::new("root_plain", PLAIN_VALUE));
+
+    collection.environments.push(Environment {
+        name: String::from("Dev"),
+        variables: vec![
+            secret_variable("env_token", SECRET_VALUE),
+            Variable::new("env_plain", PLAIN_VALUE),
+        ],
+    });
+
+    let mut folder = Folder::new("Auth");
+    folder
+        .variables
+        .push(secret_variable("folder_token", SECRET_VALUE));
+    folder
+        .variables
+        .push(Variable::new("folder_plain", PLAIN_VALUE));
+
+    let mut request = Request::new(
+        "Login",
+        Method::new("POST"),
+        "https://api.example.test/login",
+    );
+    request
+        .variables
+        .push(secret_variable("request_token", SECRET_VALUE));
+    request
+        .variables
+        .push(Variable::new("request_plain", PLAIN_VALUE));
+    folder.items.push(Item::Request(Box::new(request)));
+
+    collection.root.items.push(Item::Folder(Box::new(folder)));
+    collection
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+#[test]
+fn write_collection_never_writes_secret_values() {
+    let target = TempTarget::new("secret-scan");
+    let mut collection = secret_collection();
+
+    write_to(&target, &mut collection);
+
+    let mut files = Vec::new();
+    collect_files(target.path(), &mut files);
+    assert!(!files.is_empty());
+
+    for path in &files {
+        let contents = fs::read(path).expect("read written file");
+        assert!(
+            !contains_bytes(&contents, SECRET_VALUE.as_bytes()),
+            "secret value leaked into {}",
+            path.display()
+        );
+    }
+
+    let tree = read_tree(target.path());
+    assert!(
+        tree.values()
+            .any(|contents| contains_bytes(contents, PLAIN_VALUE.as_bytes())),
+        "non-secret value must stay in written files"
+    );
+}
+
+#[test]
+fn write_collection_keeps_secret_values_in_memory() {
+    let target = TempTarget::new("secret-memory");
+    let mut collection = secret_collection();
+
+    write_to(&target, &mut collection);
+
+    let entries = crate::secrets::collect_secret_entries(&collection);
+    assert_eq!(entries.len(), 4);
+    for entry in &entries {
+        assert_eq!(entry.value, SECRET_VALUE);
+    }
+
+    assert_eq!(collection.environments[0].variables[0].value, SECRET_VALUE);
+}
+
+#[test]
+fn write_collection_round_trip_with_secret_names() {
+    let target = TempTarget::new("secret-round-trip");
+    let mut collection = secret_collection();
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+
+    let root_secret = read
+        .root
+        .variables
+        .iter()
+        .find(|variable| variable.name == "root_token")
+        .expect("root secret");
+    assert!(root_secret.secret);
+    assert_eq!(root_secret.value, "");
+
+    let environment_secret = read.environments[0]
+        .variables
+        .iter()
+        .find(|variable| variable.name == "env_token")
+        .expect("environment secret");
+    assert!(environment_secret.secret);
+    assert_eq!(environment_secret.value, "");
+
+    let Item::Folder(folder) = &read.root.items[0] else {
+        panic!("expected folder");
+    };
+    let folder_secret = folder
+        .variables
+        .iter()
+        .find(|variable| variable.name == "folder_token")
+        .expect("folder secret");
+    assert!(folder_secret.secret);
+    assert_eq!(folder_secret.value, "");
+
+    let Item::Request(request) = &folder.items[0] else {
+        panic!("expected request");
+    };
+    let request_secret = request
+        .variables
+        .iter()
+        .find(|variable| variable.name == "request_token")
+        .expect("request secret");
+    assert!(request_secret.secret);
+    assert_eq!(request_secret.value, "");
+}
+
 fn request_from(item: &Item) -> &Request {
     match item {
         Item::Request(request) => request,
