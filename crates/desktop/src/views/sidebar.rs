@@ -6,13 +6,14 @@ use eframe::egui::{
 };
 
 use crate::state::{
-    filter_folder, format_duration, CollectionSectionTab, FilteredNode, ImportTab, PromptAction,
-    PromptModalState, RequestRef, SidebarSection, ToastTone, WorkspaceState,
+    filter_folder, format_duration, CollectionEntry, CollectionSectionTab, FilteredNode, ImportTab,
+    PromptAction, PromptModalState, RequestRef, SidebarSection, ToastTone, WorkspaceState,
 };
 use crate::theme::{status_color, Palette, RADIUS_CONTROL};
 use crate::ui_kit::{
     caption, ghost_button, icon, icon_button, method_badge, pill, tree_toggle_icon,
 };
+use crate::views::team_perms::{folder_is_read_only, folder_relative_path, EntryPermissions};
 use crate::views::UiAction;
 
 const RAIL_WIDTH: f32 = 44.0;
@@ -290,6 +291,11 @@ fn render_collections_section(
                 let col_source_path = state.collections[col_idx].source_path.clone();
                 let has_source_path = col_source_path.is_some();
                 let is_team_collection = state.collections[col_idx].source_kind == "team";
+                let permissions = if is_team_collection {
+                    crate::views::team_perms::for_entry(&state.collections[col_idx])
+                } else {
+                    None
+                };
                 let nodes = filter_folder(&state.collections[col_idx].collection.root, &query, &[]);
 
                 if !query.trim().is_empty() && nodes.is_empty() {
@@ -707,6 +713,9 @@ fn render_collections_section(
                             deferred_delete: &mut deferred_delete,
                             deferred_new_req: &mut deferred_new_req,
                             deferred_copy_curl: &mut deferred_copy_curl,
+                            entry: &state.collections[col_idx],
+                            collection_root: &state.collections[col_idx].collection.root,
+                            permissions: permissions.as_ref(),
                         };
                         render_filtered_nodes(ui, &nodes, &mut ctx_bundle);
                     }
@@ -814,6 +823,9 @@ struct TreeRenderCtx<'a> {
     deferred_delete: &'a mut Option<(usize, Vec<usize>)>,
     deferred_new_req: &'a mut Option<(usize, Vec<usize>)>,
     deferred_copy_curl: &'a mut Option<RequestRef>,
+    entry: &'a CollectionEntry,
+    collection_root: &'a Folder,
+    permissions: Option<&'a EntryPermissions>,
 }
 
 fn split_row_action_rect(full_rect: Rect) -> (Rect, Rect) {
@@ -951,6 +963,10 @@ fn render_filtered_nodes(
                 count,
                 children,
             } => {
+                let relative_path = folder_relative_path(ctx_bundle.collection_root, path);
+                let is_read_only = ctx_bundle.permissions.is_some_and(|permissions| {
+                    folder_is_read_only(ctx_bundle.entry, permissions, &relative_path)
+                });
                 let folder_id = ui.make_persistent_id(("folder", ctx_bundle.col_idx, path));
                 let mut collapsing =
                     egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -1007,7 +1023,7 @@ fn render_filtered_nodes(
                                     .size(13.5)
                                     .color(palette.text_muted),
                             );
-                            let count_reserve = 26.0;
+                            let count_reserve = if is_read_only { 44.0 } else { 26.0 };
                             let label_w = (ui.available_width() - count_reserve).max(40.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(label_w, 20.0),
@@ -1024,6 +1040,17 @@ fn render_filtered_nodes(
                                     );
                                 },
                             );
+                            if is_read_only {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(icon::LOCK_SIMPLE)
+                                            .size(11.5)
+                                            .color(palette.warning),
+                                    )
+                                    .selectable(false),
+                                )
+                                .on_hover_text("Read-only for your role");
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1055,39 +1082,43 @@ fn render_filtered_nodes(
                         ui.set_min_width(196.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
 
-                        if popup_menu_item(
-                            ui,
-                            palette,
-                            icon::FILE_PLUS,
-                            "New Request",
-                            None,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            *ctx_bundle.deferred_new_req =
-                                Some((ctx_bundle.col_idx, path.clone()));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        if popup_menu_item(
-                            ui,
-                            palette,
-                            icon::FOLDER_PLUS,
-                            "New Folder",
-                            None,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            *ctx_bundle.prompt_modal = Some(PromptModalState::new(
-                                PromptAction::NewFolder {
-                                    collection_idx: ctx_bundle.col_idx,
-                                    parent_path: path.clone(),
-                                },
+                        if is_read_only {
+                            caption(ui, palette, "Read-only for your role");
+                        } else {
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::FILE_PLUS,
+                                "New Request",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                *ctx_bundle.deferred_new_req =
+                                    Some((ctx_bundle.col_idx, path.clone()));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::FOLDER_PLUS,
                                 "New Folder",
-                                "",
-                            ));
-                            ui.memory_mut(|m| m.close_popup());
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                *ctx_bundle.prompt_modal = Some(PromptModalState::new(
+                                    PromptAction::NewFolder {
+                                        collection_idx: ctx_bundle.col_idx,
+                                        parent_path: path.clone(),
+                                    },
+                                    "New Folder",
+                                    "",
+                                ));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
                         ui.separator();
                         if popup_menu_item(ui, palette, icon::COPY, "Duplicate", None, false)
@@ -1097,32 +1128,35 @@ fn render_filtered_nodes(
                                 Some((ctx_bundle.col_idx, path.clone()));
                             ui.memory_mut(|m| m.close_popup());
                         }
-                        if popup_menu_item(
-                            ui,
-                            palette,
-                            icon::PENCIL_SIMPLE,
-                            "Rename",
-                            None,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            *ctx_bundle.prompt_modal = Some(PromptModalState::new(
-                                PromptAction::RenameItem {
-                                    collection_idx: ctx_bundle.col_idx,
-                                    path: path.clone(),
-                                },
-                                "Rename Folder",
-                                name.clone(),
-                            ));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        ui.separator();
-                        if popup_menu_item(ui, palette, icon::TRASH, "Delete", None, true)
+                        if !is_read_only {
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::PENCIL_SIMPLE,
+                                "Rename",
+                                None,
+                                false,
+                            )
                             .clicked()
-                        {
-                            *ctx_bundle.deferred_delete = Some((ctx_bundle.col_idx, path.clone()));
-                            ui.memory_mut(|m| m.close_popup());
+                            {
+                                *ctx_bundle.prompt_modal = Some(PromptModalState::new(
+                                    PromptAction::RenameItem {
+                                        collection_idx: ctx_bundle.col_idx,
+                                        path: path.clone(),
+                                    },
+                                    "Rename Folder",
+                                    name.clone(),
+                                ));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            if popup_menu_item(ui, palette, icon::TRASH, "Delete", None, true)
+                                .clicked()
+                            {
+                                *ctx_bundle.deferred_delete =
+                                    Some((ctx_bundle.col_idx, path.clone()));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
                     },
                 );

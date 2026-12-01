@@ -9,6 +9,7 @@ use cottonapi_team::git::sync::{
     fetch, is_offline_error, pull_updates, share_changes, undo_last_update, UndoConfirmation,
 };
 use cottonapi_team::layout::read_collection;
+use cottonapi_team::scanner::SecretFinding;
 use eframe::egui;
 
 use crate::state::{CollectionEntry, ToastTone, WorkspaceState};
@@ -61,7 +62,7 @@ fn lock_registry() -> std::sync::MutexGuard<'static, GitRegistry> {
     }
 }
 
-fn team_path(entry: &CollectionEntry) -> Option<&Path> {
+pub(crate) fn team_path(entry: &CollectionEntry) -> Option<&Path> {
     if entry.source_kind != "team" {
         return None;
     }
@@ -441,6 +442,29 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
         }
     };
 
+    if let Some(entry) = state.collections.get(form.collection_idx) {
+        if let Some(permissions) = crate::views::team_perms::for_entry(entry) {
+            if let Err(error) =
+                crate::views::team_perms::validate_share_paths(entry, &permissions, &paths)
+            {
+                form.error = Some(error);
+                return;
+            }
+
+            match crate::views::team_perms::scan_share_paths(entry, &paths) {
+                Ok(findings) if !findings.is_empty() => {
+                    form.error = Some(token_warning(&findings));
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    form.error = Some(error);
+                    return;
+                }
+            }
+        }
+    }
+
     match share_changes(&runner, &form.message, &paths) {
         Ok(report) if report.pushed && !report.committed => {
             form.open = false;
@@ -549,6 +573,20 @@ fn collect_share_paths(status: &RepoStatus) -> Vec<String> {
     let mut paths: Vec<String> = status.files.iter().map(|file| file.path.clone()).collect();
     paths.sort();
     paths
+}
+
+fn token_warning(findings: &[SecretFinding]) -> String {
+    findings
+        .iter()
+        .take(3)
+        .map(|finding| {
+            format!(
+                "Possible token detected in {} ({:?})",
+                finding.location, finding.kind
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
 }
 
 fn guidance(error: &GitError) -> String {
@@ -735,6 +773,22 @@ mod tests {
             guidance(&git_error(GitErrorKind::Other, "unexpected failure")),
             "unexpected failure"
         );
+    }
+
+    #[test]
+    fn token_warning_limits_to_three_lines() {
+        let findings: Vec<SecretFinding> = (0..5)
+            .map(|index| SecretFinding {
+                location: format!("file{index}.req.json"),
+                kind: cottonapi_team::scanner::FindingKind::BearerToken,
+                preview: String::from("dumm…1236"),
+            })
+            .collect();
+
+        let warning = token_warning(&findings);
+
+        assert_eq!(warning.lines().count(), 3);
+        assert!(warning.contains("Possible token detected in file0.req.json (BearerToken)"));
     }
 
     #[test]
