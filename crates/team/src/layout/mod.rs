@@ -1,6 +1,13 @@
+use crate::error::TeamError;
+use std::io;
+use std::path::Path;
+
 pub mod slug;
+
+mod read;
 mod write;
 
+pub use read::read_collection;
 pub use slug::{is_safe_slug, slugify};
 pub use write::write_collection;
 
@@ -20,6 +27,14 @@ pub struct WriteReport {
     pub requests: usize,
     pub folders: usize,
     pub environments: usize,
+}
+
+fn invalid_path(path: &Path) -> TeamError {
+    TeamError::InvalidPath(path.display().to_string())
+}
+
+fn io_error(path: &Path, error: io::Error) -> TeamError {
+    TeamError::Io(format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]

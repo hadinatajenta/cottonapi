@@ -1,7 +1,9 @@
-use super::{is_safe_slug, slugify, write_collection, CollectionManifest};
+use super::{is_safe_slug, read_collection, slugify, write_collection, CollectionManifest};
 use crate::error::TeamError;
 use crate::new_id;
-use cottonapi_core::{Collection, Environment, Folder, Item, KeyValue, Method, Request, Variable};
+use cottonapi_core::{
+    Auth, Collection, Environment, Folder, Item, KeyValue, Method, Request, Scripts, Variable,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -162,7 +164,7 @@ fn write_creates_expected_layout() {
     for relative in [
         "cotton.json",
         "folder.json",
-        "environments/dev.env.json",
+        "environments/0001-dev.env.json",
         "auth/folder.json",
         "auth/login.req.json",
         ".gitignore",
@@ -413,7 +415,7 @@ fn write_avoids_reserved_root_directory_names() {
 }
 
 #[test]
-fn write_disambiguates_duplicate_environment_names() {
+fn write_indexes_duplicate_environment_names() {
     let target = TempTarget::new("duplicate-environments");
     let mut collection = Collection::new("Environment Collisions");
 
@@ -427,8 +429,446 @@ fn write_disambiguates_duplicate_environment_names() {
     write_to(&target, &mut collection);
 
     let tree = read_tree(target.path());
-    assert!(tree.contains_key("environments/dev.env.json"));
-    assert!(tree.contains_key("environments/dev-2.env.json"));
+    assert!(tree.contains_key("environments/0001-dev.env.json"));
+    assert!(tree.contains_key("environments/0002-dev.env.json"));
+}
+
+fn full_collection() -> Collection {
+    let mut collection = Collection::new("Round Trip");
+    collection.version = Some(String::from("2.1"));
+    collection
+        .root
+        .headers
+        .push(KeyValue::new("X-Root", "root"));
+    collection.root.auth = Auth::Bearer {
+        token: String::from("root-token"),
+    };
+    collection
+        .root
+        .variables
+        .push(Variable::new("root_var", "root-value"));
+    collection.root.scripts = Scripts {
+        pre_request: Some(String::from("console.log(\"root\")")),
+        ..Scripts::default()
+    };
+    collection.root.docs = Some(String::from("Root docs"));
+
+    let mut orders = Folder::new("Orders");
+    orders.headers.push(KeyValue::new("X-Folder", "orders"));
+    orders.auth = Auth::Basic {
+        username: String::from("user"),
+        password: String::from("pass"),
+    };
+    orders
+        .variables
+        .push(Variable::new("folder_var", "folder-value"));
+    orders.scripts = Scripts {
+        post_response: Some(String::from("console.log(\"orders\")")),
+        ..Scripts::default()
+    };
+    orders.docs = Some(String::from("Orders docs"));
+    orders.items.push(Item::Request(Box::new(Request::new(
+        "List Orders",
+        Method::new("GET"),
+        "https://api.example.test/orders",
+    ))));
+
+    let mut history = Folder::new("History");
+    history.items.push(Item::Request(Box::new(Request::new(
+        "Old Orders",
+        Method::new("GET"),
+        "https://api.example.test/orders/history",
+    ))));
+    orders.items.push(Item::Folder(Box::new(history)));
+
+    collection.root.items.push(Item::Folder(Box::new(orders)));
+    collection
+        .root
+        .items
+        .push(Item::Request(Box::new(Request::new(
+            "Health",
+            Method::new("GET"),
+            "https://api.example.test/health",
+        ))));
+
+    collection.environments.push(Environment {
+        name: String::from("Zulu"),
+        variables: vec![Variable::new("base_url", "https://zulu.example.test")],
+    });
+    collection.environments.push(Environment {
+        name: String::from("Alpha"),
+        variables: vec![Variable::new("base_url", "https://alpha.example.test")],
+    });
+
+    collection
+}
+
+#[test]
+fn read_round_trips_written_collection() {
+    let target = TempTarget::new("read-round-trip");
+    let mut collection = full_collection();
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+
+    assert_eq!(read, collection);
+}
+
+#[test]
+fn read_restores_item_order_from_seq() {
+    let target = TempTarget::new("read-item-order");
+    let mut collection = Collection::new("Item Order");
+
+    collection
+        .root
+        .items
+        .push(Item::Request(Box::new(Request::new(
+            "Charlie",
+            Method::new("GET"),
+            "https://api.example.test/charlie",
+        ))));
+
+    let mut alpha = Folder::new("Alpha Folder");
+    alpha.items.push(Item::Request(Box::new(Request::new(
+        "Inside",
+        Method::new("GET"),
+        "https://api.example.test/inside",
+    ))));
+    collection.root.items.push(Item::Folder(Box::new(alpha)));
+    collection
+        .root
+        .items
+        .push(Item::Request(Box::new(Request::new(
+            "Bravo",
+            Method::new("GET"),
+            "https://api.example.test/bravo",
+        ))));
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+
+    let names: Vec<&str> = read
+        .root
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Request(request) => request.name.as_str(),
+            Item::Folder(folder) => folder.name.as_str(),
+        })
+        .collect();
+
+    assert_eq!(names, vec!["Charlie", "Alpha Folder", "Bravo"]);
+    assert_eq!(read, collection);
+}
+
+#[test]
+fn read_restores_environment_order() {
+    let target = TempTarget::new("read-environment-order");
+    let mut collection = Collection::new("Environment Order");
+
+    collection.environments.push(Environment {
+        name: String::from("Zulu"),
+        variables: vec![Variable::new("host", "zulu")],
+    });
+    collection.environments.push(Environment {
+        name: String::from("Alpha"),
+        variables: vec![Variable::new("host", "alpha")],
+    });
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+
+    let names: Vec<&str> = read
+        .environments
+        .iter()
+        .map(|environment| environment.name.as_str())
+        .collect();
+
+    assert_eq!(names, vec!["Zulu", "Alpha"]);
+    assert!(target
+        .path()
+        .join("environments/0001-zulu.env.json")
+        .is_file());
+    assert!(target
+        .path()
+        .join("environments/0002-alpha.env.json")
+        .is_file());
+}
+
+#[test]
+fn read_restores_root_metadata() {
+    let target = TempTarget::new("read-root-metadata");
+    let mut collection = Collection::new("Root Metadata");
+    collection
+        .root
+        .headers
+        .push(KeyValue::new("X-Root", "root"));
+    collection.root.auth = Auth::Bearer {
+        token: String::from("root-token"),
+    };
+    collection
+        .root
+        .variables
+        .push(Variable::new("root_var", "root-value"));
+    collection.root.docs = Some(String::from("Root docs"));
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+    let manifest: CollectionManifest = serde_json::from_slice(
+        &fs::read(target.path().join("cotton.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+
+    assert_eq!(read.root.headers, collection.root.headers);
+    assert_eq!(read.root.auth, collection.root.auth);
+    assert_eq!(read.root.variables, collection.root.variables);
+    assert_eq!(read.root.docs, collection.root.docs);
+    assert_eq!(read.root.id.as_deref(), Some(manifest.id.as_str()));
+}
+
+#[test]
+fn read_rejects_missing_manifest() {
+    let target = TempTarget::new("read-missing-manifest");
+    fs::create_dir_all(target.path()).expect("create target");
+
+    let error = read_collection(target.path()).expect_err("missing manifest");
+
+    assert!(matches!(error, TeamError::Io(_)));
+}
+
+#[test]
+fn read_rejects_newer_format_version() {
+    let target = TempTarget::new("read-newer-format");
+    fs::create_dir_all(target.path()).expect("create target");
+    fs::write(
+        target.path().join("cotton.json"),
+        r#"{"format_version": 2, "id": "01JTEST", "name": "Future"}"#,
+    )
+    .expect("write manifest");
+
+    let error = read_collection(target.path()).expect_err("newer format version");
+
+    match error {
+        TeamError::InvalidPath(message) => assert!(message.contains("format_version")),
+        other => panic!("expected InvalidPath, got {other:?}"),
+    }
+}
+
+#[test]
+fn read_rejects_folder_metadata_with_items() {
+    let target = TempTarget::new("read-folder-items");
+    fs::create_dir_all(target.path()).expect("create target");
+    fs::write(
+        target.path().join("cotton.json"),
+        r#"{"format_version": 1, "id": "01JTEST", "name": "Broken"}"#,
+    )
+    .expect("write manifest");
+
+    let mut root = Folder::new("Broken");
+    root.items.push(Item::Request(Box::new(Request::new(
+        "Unexpected",
+        Method::new("GET"),
+        "https://api.example.test/unexpected",
+    ))));
+    fs::write(
+        target.path().join("folder.json"),
+        serde_json::to_vec(&root).expect("serialize folder"),
+    )
+    .expect("write folder metadata");
+
+    let error = read_collection(target.path()).expect_err("folder metadata with items");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[test]
+fn read_ignores_unrelated_repository_files() {
+    let target = TempTarget::new("read-unrelated");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::write(target.path().join("README.md"), "# Docs\n").expect("write readme");
+    fs::create_dir_all(target.path().join("docs")).expect("create docs");
+    fs::write(target.path().join("docs/notes.md"), "notes\n").expect("write notes");
+    fs::create_dir_all(target.path().join(".github/workflows")).expect("create workflows");
+    fs::write(target.path().join(".github/workflows/ci.yml"), "name: ci\n")
+        .expect("write workflow");
+    fs::write(target.path().join("cotton.team.json"), "{}\n").expect("write team config");
+
+    let read = read_collection(target.path()).expect("read collection");
+
+    assert_eq!(read, collection);
+}
+
+#[test]
+fn read_rejects_broken_folder_with_requests() {
+    let target = TempTarget::new("read-broken-folder");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    let broken = target.path().join("broken");
+    fs::create_dir_all(&broken).expect("create broken folder");
+    fs::write(
+        broken.join("x.req.json"),
+        serde_json::to_vec(&Request::new(
+            "Orphan",
+            Method::new("GET"),
+            "https://api.example.test/orphan",
+        ))
+        .expect("serialize request"),
+    )
+    .expect("write orphan request");
+
+    let error = read_collection(target.path()).expect_err("broken folder");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_rejects_symlink_entry() {
+    use std::os::unix::fs::symlink;
+
+    let target = TempTarget::new("read-symlink");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    symlink("cotton.json", target.path().join("linked.req.json")).expect("create symlink");
+
+    let error = read_collection(target.path()).expect_err("symlink entry");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_rejects_symlinked_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let target = TempTarget::new("read-symlink-manifest");
+    let external = TempTarget::new("read-symlink-manifest-external");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(external.path()).expect("create external target");
+    fs::write(
+        external.path().join("cotton.json"),
+        r#"{"format_version": 1, "id": "01JTEST", "name": "External"}"#,
+    )
+    .expect("write external manifest");
+
+    fs::remove_file(target.path().join("cotton.json")).expect("remove manifest");
+    symlink(
+        external.path().join("cotton.json"),
+        target.path().join("cotton.json"),
+    )
+    .expect("create manifest symlink");
+
+    let error = read_collection(target.path()).expect_err("symlinked manifest");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_rejects_symlinked_folder_metadata() {
+    use std::os::unix::fs::symlink;
+
+    let target = TempTarget::new("read-symlink-folder-metadata");
+    let external = TempTarget::new("read-symlink-folder-metadata-external");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(external.path()).expect("create external target");
+    fs::write(
+        external.path().join("folder.json"),
+        r#"{"name": "External"}"#,
+    )
+    .expect("write external folder metadata");
+
+    let metadata_path = target.path().join("auth/folder.json");
+    fs::remove_file(&metadata_path).expect("remove folder metadata");
+    symlink(external.path().join("folder.json"), &metadata_path)
+        .expect("create folder metadata symlink");
+
+    let error = read_collection(target.path()).expect_err("symlinked folder metadata");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_rejects_symlinked_environment_file() {
+    use std::os::unix::fs::symlink;
+
+    let target = TempTarget::new("read-symlink-environment");
+    let external = TempTarget::new("read-symlink-environment-external");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(external.path()).expect("create external target");
+    fs::write(
+        external.path().join("dev.env.json"),
+        r#"{"name": "External", "variables": []}"#,
+    )
+    .expect("write external environment");
+
+    let environment_path = target.path().join("environments/0001-dev.env.json");
+    fs::remove_file(&environment_path).expect("remove environment");
+    symlink(external.path().join("dev.env.json"), &environment_path)
+        .expect("create environment symlink");
+
+    let error = read_collection(target.path()).expect_err("symlinked environment");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+}
+
+#[test]
+fn read_preserves_metadata_of_nested_folder() {
+    let target = TempTarget::new("read-nested-metadata");
+    let mut collection = Collection::new("Nested Metadata");
+
+    let mut child = Folder::new("Child");
+    child.headers.push(KeyValue::new("X-Child", "child"));
+    child.auth = Auth::Basic {
+        username: String::from("child-user"),
+        password: String::from("child-pass"),
+    };
+    child
+        .variables
+        .push(Variable::new("child_var", "child-value"));
+    child.scripts = Scripts {
+        tests: Some(String::from("assert true")),
+        ..Scripts::default()
+    };
+    child.docs = Some(String::from("Child docs"));
+    collection.root.items.push(Item::Folder(Box::new(child)));
+
+    write_to(&target, &mut collection);
+    let read = read_collection(target.path()).expect("read collection");
+
+    let written_child = folder_from(&collection.root.items[0]);
+    let read_child = folder_from(&read.root.items[0]);
+
+    assert_eq!(read_child, written_child);
+    assert_eq!(read_child.seq, Some(10));
+    assert_eq!(read_child.headers[0].name, "X-Child");
+    assert_eq!(read_child.auth, written_child.auth);
+    assert_eq!(read_child.variables[0].name, "child_var");
+    assert_eq!(read_child.scripts.tests.as_deref(), Some("assert true"));
+    assert_eq!(read_child.docs.as_deref(), Some("Child docs"));
+}
+
+#[test]
+fn read_missing_environments_directory_yields_empty_list() {
+    let target = TempTarget::new("read-no-environments");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+    fs::remove_dir_all(target.path().join("environments")).expect("remove environments");
+
+    let read = read_collection(target.path()).expect("read collection");
+
+    assert!(read.environments.is_empty());
 }
 
 fn request_from(item: &Item) -> &Request {

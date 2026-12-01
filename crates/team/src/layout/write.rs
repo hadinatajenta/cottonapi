@@ -1,4 +1,4 @@
-use super::{CollectionManifest, WriteReport, LAYOUT_VERSION};
+use super::{invalid_path, io_error, CollectionManifest, WriteReport, LAYOUT_VERSION};
 use crate::error::{TeamError, TeamResult};
 use crate::id::ensure_id;
 use crate::layout::slug::slugify;
@@ -105,10 +105,13 @@ fn write_environments(
     let directory = target.join("environments");
     create_directory(&directory)?;
 
-    let mut used = BTreeSet::new();
-    for environment in &collection.environments {
-        let name = unique_numbered_name(slugify(&environment.name), &mut used);
-        write_json(&directory.join(format!("{name}.env.json")), environment)?;
+    for (position, environment) in collection.environments.iter().enumerate() {
+        let index = position + 1;
+        let name = slugify(&environment.name);
+        write_json(
+            &directory.join(format!("{index:04}-{name}.env.json")),
+            environment,
+        )?;
         report.environments += 1;
     }
 
@@ -187,21 +190,6 @@ fn unique_name(base: String, id: &str, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn unique_numbered_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-
-    let mut index = 2u32;
-    loop {
-        let numbered = format!("{base}-{index}");
-        if used.insert(numbered.clone()) {
-            return numbered;
-        }
-        index += 1;
-    }
-}
-
 fn id_suffix(id: &str) -> String {
     let alphanumeric: Vec<char> = id
         .chars()
@@ -230,12 +218,4 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> TeamResult<()> {
         .map_err(|error| TeamError::Io(format!("{}: {error}", path.display())))?;
     contents.push('\n');
     write_text(path, &contents)
-}
-
-fn invalid_path(path: &Path) -> TeamError {
-    TeamError::InvalidPath(path.display().to_string())
-}
-
-fn io_error(path: &Path, error: io::Error) -> TeamError {
-    TeamError::Io(format!("{}: {error}", path.display()))
 }

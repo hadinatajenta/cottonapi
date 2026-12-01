@@ -16,6 +16,13 @@ Format: konteks, opsi, pilihan, alasan. Prioritas: keamanan data dan secret, kom
 - Pilihan: crate `ulid` 1.2 dengan feature default.
 - Alasan: format ULID sesuai plan, sumber tersedia offline, tidak menulis kriptografi sendiri.
 
+## D-007: Nama file environment memakai prefiks urutan
+
+- Konteks: urutan `Collection.environments` harus bertahan setelah round-trip, sedangkan membaca ulang direktori bergantung urutan nama file.
+- Opsi: (a) mengurutkan environment berdasarkan nama (mengubah urutan), (b) file indeks terpisah, (c) prefiks urutan pada nama file.
+- Pilihan: file `environments/0001-<slug>.env.json`, `0002-...` sesuai urutan Vec.
+- Alasan: urutan Vec dipertahankan tanpa file indeks tambahan, deterministik, dan tetap mudah dibaca manusia.
+
 ## D-004: Metadata root folder disimpan di `folder.json`
 
 - Konteks: struktur repo di plan hanya menampilkan `cotton.json` di root, padahal `Folder` root bisa punya headers, auth, variables, dan scripts.
