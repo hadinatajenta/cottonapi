@@ -2,7 +2,7 @@
 
 ## Fase aktif
 
-Fase 4 — Permission (mulai 2026-12-01). Fase 0–3 LULUS.
+Fase U — Variable autocomplete (mulai 2026-12-01). Fase 0–4 LULUS.
 
 ## Tugas Fase 3
 
@@ -18,9 +18,11 @@ Fase 4 — Permission (mulai 2026-12-01). Fase 0–3 LULUS.
 
 | Tugas | Judul | Status |
 |---|---|---|
-| 4-1 | `perms.rs`: config, can(), protected paths, CODEOWNERS template | TODO |
-| 4-2 | Validasi pra-commit di Share + UI read-only | TODO |
-| 4-3 | Propose changes (branch + PR/compare URL) | TODO |
+| 4-1 | `perms.rs`: config, can(), protected paths, CODEOWNERS template | DONE |
+| 4-2 | Validasi pra-commit di Share + UI read-only | DONE |
+| 4-3 | Propose changes (branch + PR/compare URL) | DONE |
+| 4-4 | UI Propose + Generate CODEOWNERS | DONE |
+| 4-5 | Amankan penulisan CODEOWNERS | DONE |
 
 ## Tugas Fase 1
 
@@ -39,6 +41,7 @@ Fase 4 — Permission (mulai 2026-12-01). Fase 0–3 LULUS.
 - Fase 1: 6 tugas (1-1 … 1-6), gate lulus, tag `team-phase-1`.
 - Fase 2: 5 tugas (2-1 … 2-5), gate lulus dengan DEFERRED file watcher, tag `team-phase-2`.
 - Fase 3: 5 tugas (3-1 … 3-5), gate lulus, tag `team-phase-3`.
+- Fase 4: 5 tugas (4-1 … 4-5), gate lulus dengan catatan UX read-only, tag `team-phase-4`.
 
 ## Riwayat gate
 
@@ -48,6 +51,14 @@ Fase 4 — Permission (mulai 2026-12-01). Fase 0–3 LULUS.
 | 1 | LULUS | `team-phase-1` | `docs/team/gates/phase-1.md` |
 | 2 | LULUS (DEFERRED: file watcher/banner) | `team-phase-2` | `docs/team/gates/phase-2.md` |
 | 3 | LULUS | `team-phase-3` | `docs/team/gates/phase-3.md` |
+| 4 | LULUS (catatan: editor read-only belum disabled) | `team-phase-4` | `docs/team/gates/phase-4.md` |
+
+## Tugas Fase U
+
+| Tugas | Judul | Status |
+|---|---|---|
+| U-1 | `variable_suggestions` berbasis kursor + kasus tepi | TODO |
+| U-2 | Terima dengan Enter/Tab/klik, ganti variabel lama, pasang di editor lain | TODO |
 
 ## DEFERRED
 
