@@ -1,6 +1,7 @@
-use super::{invalid_path, io_error, CollectionManifest, LAYOUT_VERSION};
+use super::{invalid_path, io_error, LAYOUT_VERSION};
 use crate::error::{TeamError, TeamResult};
 use cottonapi_core::{Collection, Environment, Folder, Item, Request};
+use serde::Deserialize;
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
@@ -11,6 +12,17 @@ const FOLDER_METADATA_FILE: &str = "folder.json";
 const ENVIRONMENTS_DIRECTORY: &str = "environments";
 const REQUEST_SUFFIX: &str = ".req.json";
 const ENVIRONMENT_SUFFIX: &str = ".env.json";
+
+#[derive(Debug, Deserialize)]
+struct StoredManifest {
+    #[serde(default)]
+    format_version: u32,
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+}
 
 pub fn read_collection(target: &Path) -> TeamResult<Collection> {
     validate_target(target)?;
@@ -43,11 +55,11 @@ fn validate_target(target: &Path) -> TeamResult<()> {
     }
 }
 
-fn read_manifest(target: &Path) -> TeamResult<CollectionManifest> {
+fn read_manifest(target: &Path) -> TeamResult<StoredManifest> {
     read_json(&target.join(MANIFEST_FILE))
 }
 
-fn supported_format_version(target: &Path, manifest: &CollectionManifest) -> TeamResult<u32> {
+fn supported_format_version(target: &Path, manifest: &StoredManifest) -> TeamResult<u32> {
     if manifest.format_version > LAYOUT_VERSION {
         return Err(TeamError::InvalidPath(format!(
             "{}: format_version {} is newer than supported version {}",
@@ -64,7 +76,7 @@ fn supported_format_version(target: &Path, manifest: &CollectionManifest) -> Tea
     Ok(manifest.format_version)
 }
 
-fn read_root(target: &Path, manifest: &CollectionManifest) -> TeamResult<Folder> {
+fn read_root(target: &Path, manifest: &StoredManifest) -> TeamResult<Folder> {
     let metadata_path = target.join(FOLDER_METADATA_FILE);
     let metadata = match read_optional_folder_metadata(&metadata_path)? {
         Some(metadata) => metadata,
@@ -72,7 +84,9 @@ fn read_root(target: &Path, manifest: &CollectionManifest) -> TeamResult<Folder>
     };
 
     let mut root = read_folder(target, metadata)?;
-    root.id = Some(manifest.id.clone());
+    if manifest.id.is_some() {
+        root.id = manifest.id.clone();
+    }
     Ok(root)
 }
 

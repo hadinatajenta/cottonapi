@@ -830,7 +830,10 @@ dependencies = [
 name = "cottonapi-team"
 version = "0.1.0"
 dependencies = [
+ "cottonapi-bru",
  "cottonapi-core",
+ "cottonapi-import",
+ "cottonapi-postman",
  "serde",
  "serde_json",
  "ulid",
