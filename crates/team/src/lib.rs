@@ -2,6 +2,7 @@ pub mod convert;
 pub mod error;
 pub mod id;
 pub mod layout;
+pub mod scanner;
 pub mod secrets;
 
 pub use error::{TeamError, TeamResult};
