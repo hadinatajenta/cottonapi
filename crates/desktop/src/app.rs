@@ -673,7 +673,13 @@ impl CottonApiApp {
                     .set_toast(ToastTone::Warning, "Enter a request URL before sending");
                 return;
             }
-            let exec_ctx = self.state.execution_context_for_tab(tab);
+            let exec_ctx = match views::team_secrets::execution_context_for_tab(&self.state, tab) {
+                Ok(exec_ctx) => exec_ctx,
+                Err(error) => {
+                    self.state.set_toast(ToastTone::Error, error);
+                    return;
+                }
+            };
             (tab.id, tab.request.clone(), exec_ctx)
         };
 
@@ -712,6 +718,14 @@ impl CottonApiApp {
         else {
             return;
         };
+        let collection =
+            match views::team_secrets::collection_for_run(entry, self.state.active_env.as_deref()) {
+                Ok(collection) => collection,
+                Err(error) => {
+                    self.state.runner_modal.error = Some(error);
+                    return;
+                }
+            };
         let filter = self.state.runner_modal.filter.trim();
         let options = RunOptions {
             filter: (!filter.is_empty()).then(|| filter.to_string()),
@@ -722,7 +736,7 @@ impl CottonApiApp {
         self.state.runner_modal.report = None;
         self.state.runner_modal.error = None;
         let run = runner.start_collection_run(
-            entry.collection.clone(),
+            collection,
             self.state.active_env.clone(),
             options,
             ctx.clone(),

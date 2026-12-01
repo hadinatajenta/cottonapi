@@ -11,8 +11,9 @@ Fase 1 — Lokal + env + secret (mulai 2026-12-01). Fase 0 LULUS, tag `team-phas
 | 1-1 | `secrets`: tulis nilai secret ke store lokal, repo hanya nama | DONE |
 | 1-2 | Keychain (crate `keyring`) + fallback file lokal | DONE |
 | 1-3 | scanner token (JWT, Bearer, key panjang) | DONE |
-| 1-4 | resolusi variabel di engine | TODO |
+| 1-4 | resolusi variabel di engine | DONE |
 | 1-5 | form "Isi secret yang dibutuhkan" + hook UI | TODO |
+| 1-6 | persist secret konversi, redaksi workspace, request-scoped secret | TODO |
 
 ## Selesai
 

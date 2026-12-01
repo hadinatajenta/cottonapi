@@ -473,4 +473,18 @@ mod tests {
         let err = resolve_request(&req, &ctx).await.expect_err("must fail");
         assert!(err.to_string().contains("cannot read file"));
     }
+
+    #[tokio::test]
+    async fn request_variables_override_context_variables() {
+        let mut request = Request::new("Override", Method::new("GET"), "{{base}}/ping");
+        request.variables = vec![Variable::new("base", "https://request.example.test")];
+
+        let mut context = build_execution_context(&Collection::new("c"), &[], None);
+        context
+            .variables
+            .insert("base".into(), "https://context.example.test".into());
+
+        let resolved = resolve_request(&request, &context).await.expect("resolve");
+        assert_eq!(resolved.url.as_str(), "https://request.example.test/ping");
+    }
 }
