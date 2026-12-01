@@ -2,6 +2,7 @@ use cottonapi_core::{Collection, Environment};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod apply;
 mod fields;
 mod state;
 mod tree;
@@ -9,6 +10,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+pub use apply::resolve_conflicts;
 pub use state::{clear_merge_state, load_merge_state, merge_state_path, save_merge_state};
 
 use fields::{
@@ -56,6 +58,14 @@ pub struct FieldConflict {
 pub struct ThreeWayMerge {
     pub merged: Collection,
     pub conflicts: Vec<FieldConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictResolution {
+    Ours,
+    Theirs,
+    Both,
+    Custom(String),
 }
 
 pub fn merge_collections(

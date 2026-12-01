@@ -1,6 +1,6 @@
 use super::{
-    clear_merge_state, load_merge_state, merge_collections, merge_state_path, save_merge_state,
-    ConflictKind, MergeItemKind, ThreeWayMerge,
+    clear_merge_state, load_merge_state, merge_collections, merge_state_path, resolve_conflicts,
+    save_merge_state, ConflictKind, ConflictResolution, MergeItemKind, ThreeWayMerge,
 };
 use crate::error::TeamError;
 use crate::new_id;
@@ -785,4 +785,283 @@ fn merge_state_corrupt_is_store_error() {
     let error = load_merge_state(&path).expect_err("corrupt merge state is an error");
 
     assert!(matches!(error, TeamError::Store(_)));
+}
+
+#[test]
+fn resolves_field_conflict_with_theirs() {
+    let merge = conflicting_merge();
+
+    let resolved =
+        resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("resolve theirs");
+
+    assert_eq!(
+        request_ref(&resolved, "req-1")
+            .expect("resolved request")
+            .url,
+        "/theirs"
+    );
+}
+
+#[test]
+fn resolves_field_conflict_with_custom() {
+    let merge = conflicting_merge();
+
+    let resolved = resolve_conflicts(
+        &merge,
+        &[ConflictResolution::Custom(String::from("\"/custom\""))],
+    )
+    .expect("resolve custom");
+
+    assert_eq!(
+        request_ref(&resolved, "req-1")
+            .expect("resolved request")
+            .url,
+        "/custom"
+    );
+}
+
+#[test]
+fn resolves_field_conflict_with_ours() {
+    let merge = conflicting_merge();
+
+    let resolved = resolve_conflicts(&merge, &[ConflictResolution::Ours]).expect("resolve ours");
+
+    assert_eq!(
+        request_ref(&resolved, "req-1")
+            .expect("resolved request")
+            .url,
+        "/ours"
+    );
+}
+
+#[test]
+fn both_unions_list_values() {
+    let mut base = collection_with(vec![request("req-1", "Ping", "/ping")]);
+    request_mut(&mut base, "req-1")
+        .headers
+        .push(KeyValue::new("X-Trace", "base"));
+    request_mut(&mut base, "req-1")
+        .headers
+        .push(KeyValue::new("X-Shared", "shared"));
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    request_mut(&mut ours, "req-1").headers[0].value = String::from("ours");
+    request_mut(&mut theirs, "req-1").headers[0].value = String::from("theirs");
+
+    let merge = merge_collections(&base, &ours, &theirs);
+    assert_eq!(merge.conflicts.len(), 1);
+    assert_eq!(merge.conflicts[0].field, "headers");
+
+    let resolved = resolve_conflicts(&merge, &[ConflictResolution::Both]).expect("resolve both");
+    let headers = &request_ref(&resolved, "req-1")
+        .expect("resolved request")
+        .headers;
+
+    assert_eq!(headers.len(), 3);
+    assert!(headers
+        .iter()
+        .any(|header| header.name == "X-Trace" && header.value == "ours"));
+    assert!(headers
+        .iter()
+        .any(|header| header.name == "X-Trace" && header.value == "theirs"));
+    assert_eq!(
+        headers
+            .iter()
+            .filter(|header| header.name == "X-Shared")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn theirs_deletes_request_on_modify_delete() {
+    let base = collection_with(vec![request("req-1", "Ping", "/base")]);
+    let mut ours = base.clone();
+    request_mut(&mut ours, "req-1").url = String::from("/ours");
+    let theirs = collection_with(Vec::new());
+
+    let merge = merge_collections(&base, &ours, &theirs);
+    assert_eq!(merge.conflicts.len(), 1);
+    assert_eq!(merge.conflicts[0].kind, ConflictKind::ModifyDelete);
+
+    let resolved =
+        resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("resolve delete");
+
+    assert!(request_ref(&resolved, "req-1").is_none());
+    assert_eq!(resolved.request_count(), 0);
+}
+
+#[test]
+fn resolution_count_must_match_conflicts() {
+    let merge = conflicting_merge();
+
+    let too_few = resolve_conflicts(&merge, &[]).expect_err("missing resolution is an error");
+    assert!(matches!(too_few, TeamError::Merge(_)));
+
+    let too_many = resolve_conflicts(
+        &merge,
+        &[ConflictResolution::Ours, ConflictResolution::Ours],
+    )
+    .expect_err("extra resolution is an error");
+    assert!(matches!(too_many, TeamError::Merge(_)));
+}
+
+#[test]
+fn invalid_custom_json_returns_merge_error() {
+    let merge = conflicting_merge();
+
+    let error = resolve_conflicts(&merge, &[ConflictResolution::Custom(String::from("{"))])
+        .expect_err("invalid custom json is an error");
+
+    assert!(matches!(error, TeamError::Merge(_)));
+}
+
+#[test]
+fn both_rejects_non_array_field() {
+    let merge = conflicting_merge();
+
+    let error =
+        resolve_conflicts(&merge, &[ConflictResolution::Both]).expect_err("both on url fails");
+
+    assert!(matches!(error, TeamError::Merge(_)));
+}
+
+#[test]
+fn resolve_is_deterministic() {
+    let merge = conflicting_merge();
+
+    let first = resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("first resolution");
+    let second =
+        resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("second resolution");
+
+    assert_eq!(first, second);
+}
+
+#[test]
+fn resolve_does_not_mutate_merge() {
+    let merge = conflicting_merge();
+    let before = merge.clone();
+
+    resolve_conflicts(
+        &merge,
+        &[ConflictResolution::Custom(String::from("\"/custom\""))],
+    )
+    .expect("resolve custom");
+
+    assert_eq!(merge, before);
+}
+
+#[test]
+fn resume_saved_state_then_resolve() {
+    let target = TempTarget::new("resolve-resume");
+    let path = merge_state_path(target.path());
+    save_merge_state(&path, &conflicting_merge()).expect("save merge state");
+
+    let resumed = load_merge_state(&path)
+        .expect("load merge state")
+        .expect("merge state is present");
+    let resolved =
+        resolve_conflicts(&resumed, &[ConflictResolution::Theirs]).expect("resolve resumed merge");
+
+    assert_eq!(
+        request_ref(&resolved, "req-1")
+            .expect("resolved request")
+            .url,
+        "/theirs"
+    );
+}
+
+#[test]
+fn resolves_collection_and_environment_fields() {
+    let base = collection_with(Vec::new());
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    ours.name = String::from("Ours API");
+    theirs.name = String::from("Theirs API");
+    let base_environment = Environment {
+        name: String::from("Dev"),
+        variables: vec![Variable::new("base_url", "https://base.example.test")],
+    };
+    ours.environments.push(Environment {
+        name: String::from("Dev"),
+        variables: vec![Variable::new("base_url", "https://ours.example.test")],
+    });
+    theirs.environments.push(Environment {
+        name: String::from("Dev"),
+        variables: vec![Variable::new("base_url", "https://theirs.example.test")],
+    });
+    let base = {
+        let mut base = base;
+        base.environments.push(base_environment);
+        base
+    };
+
+    let merge = merge_collections(&base, &ours, &theirs);
+    assert_eq!(merge.conflicts.len(), 2);
+
+    let resolved = resolve_conflicts(
+        &merge,
+        &[ConflictResolution::Theirs, ConflictResolution::Theirs],
+    )
+    .expect("resolve collection and environment");
+
+    assert_eq!(resolved.name, "Theirs API");
+    assert_eq!(resolved.environments.len(), 1);
+    assert_eq!(
+        resolved.environments[0].variables[0].value,
+        "https://theirs.example.test"
+    );
+}
+
+#[test]
+fn resolves_folder_field_by_path() {
+    let mut base = collection_with(Vec::new());
+    let mut folder = Folder::new("Users");
+    folder.docs = Some(String::from("base"));
+    base.root.items.push(Item::Folder(Box::new(folder)));
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    let Item::Folder(our_folder) = &mut ours.root.items[0] else {
+        panic!("expected folder");
+    };
+    our_folder.docs = Some(String::from("ours"));
+    let Item::Folder(their_folder) = &mut theirs.root.items[0] else {
+        panic!("expected folder");
+    };
+    their_folder.docs = Some(String::from("theirs"));
+
+    let merge = merge_collections(&base, &ours, &theirs);
+    assert_eq!(merge.conflicts.len(), 1);
+    assert_eq!(merge.conflicts[0].item.key, "path:Users");
+
+    let resolved =
+        resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("resolve folder");
+
+    let Item::Folder(folder) = &resolved.root.items[0] else {
+        panic!("expected resolved folder");
+    };
+    assert_eq!(folder.docs.as_deref(), Some("theirs"));
+}
+
+#[test]
+fn restores_request_on_modify_delete() {
+    let base = collection_with(vec![request("req-1", "Ping", "/base")]);
+    let ours = collection_with(Vec::new());
+    let mut theirs = base.clone();
+    request_mut(&mut theirs, "req-1").url = String::from("/theirs");
+
+    let merge = merge_collections(&base, &ours, &theirs);
+    assert_eq!(merge.conflicts.len(), 1);
+    assert_eq!(merge.conflicts[0].kind, ConflictKind::ModifyDelete);
+    assert!(merge.conflicts[0].theirs.is_some());
+
+    let resolved =
+        resolve_conflicts(&merge, &[ConflictResolution::Theirs]).expect("restore request");
+
+    assert_eq!(
+        request_ref(&resolved, "req-1")
+            .expect("restored request")
+            .url,
+        "/theirs"
+    );
 }

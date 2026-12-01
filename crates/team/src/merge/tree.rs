@@ -109,7 +109,7 @@ pub(super) fn folder_identity(folder: &Folder, path: &[String]) -> String {
     }
 }
 
-fn request_identity(request: &Request, folder_path: &[String]) -> String {
+pub(super) fn request_identity(request: &Request, folder_path: &[String]) -> String {
     match request.id.as_ref().filter(|id| !id.is_empty()) {
         Some(id) => id.clone(),
         None => {
