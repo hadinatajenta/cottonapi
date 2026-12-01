@@ -7,6 +7,7 @@ pub enum TeamError {
     Io(String),
     Store(String),
     Merge(String),
+    Permission(String),
 }
 
 pub type TeamResult<T> = Result<T, TeamError>;
@@ -19,6 +20,7 @@ impl fmt::Display for TeamError {
             TeamError::Io(message) => write!(formatter, "io error: {message}"),
             TeamError::Store(message) => write!(formatter, "store error: {message}"),
             TeamError::Merge(message) => write!(formatter, "merge error: {message}"),
+            TeamError::Permission(message) => write!(formatter, "permission denied: {message}"),
         }
     }
 }
