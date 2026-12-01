@@ -1,7 +1,8 @@
 use crate::error::{TeamError, TeamResult};
 use crate::merge::ThreeWayMerge;
+use crate::secrets::write_private_file;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub fn merge_state_path(repository: &Path) -> PathBuf {
@@ -33,60 +34,6 @@ pub fn clear_merge_state(path: &Path) -> TeamResult<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(store_error(path, error)),
     }
-}
-
-fn write_private_file(path: &Path, contents: &[u8]) -> TeamResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| store_error(parent, error))?;
-    }
-
-    let temporary_path = temporary_path(path);
-    if let Err(error) = write_temporary_file(&temporary_path, contents) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-
-    fs::rename(&temporary_path, path).map_err(|error| {
-        let _ = fs::remove_file(&temporary_path);
-        store_error(path, error)
-    })
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".tmp");
-    PathBuf::from(name)
-}
-
-fn write_temporary_file(path: &Path, contents: &[u8]) -> TeamResult<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options
-        .open(path)
-        .map_err(|error| store_error(path, error))?;
-    file.write_all(contents)
-        .map_err(|error| store_error(path, error))?;
-    file.sync_all().map_err(|error| store_error(path, error))?;
-    restrict_permissions(path)
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> TeamResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|error| store_error(path, error))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> TeamResult<()> {
-    Ok(())
 }
 
 fn store_error(path: &Path, error: impl std::fmt::Display) -> TeamError {

@@ -7,6 +7,7 @@ pub mod response_pane;
 pub mod sidebar;
 pub mod team_convert;
 pub mod team_git;
+pub mod team_merge;
 pub mod team_secrets;
 
 use std::path::PathBuf;

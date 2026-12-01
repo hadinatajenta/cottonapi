@@ -615,6 +615,21 @@ fn render_collections_section(
                                 crate::views::team_git::open_undo_confirm(ui.ctx(), col_idx, state);
                                 ui.memory_mut(|m| m.close_popup());
                             }
+                            if crate::views::team_merge::has_saved_merge(
+                                &state.collections[col_idx],
+                            ) && popup_menu_item(
+                                ui,
+                                palette,
+                                icon::WARNING,
+                                "Resolve conflicts",
+                                None,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                crate::views::team_merge::open_resolver(ui.ctx(), state, col_idx);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
                         if has_source_path
                             && popup_menu_item(

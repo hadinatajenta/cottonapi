@@ -1514,6 +1514,7 @@ impl eframe::App for CottonApiApp {
         views::modals::render_all(ctx, palette, &mut self.state, &mut actions);
         views::team_secrets::render_form(ctx, palette, &mut self.state);
         views::team_git::render(ctx, palette, &mut self.state);
+        views::team_merge::render(ctx, palette, &mut self.state);
         self.render_toast(ctx, palette);
 
         self.process_actions(ctx, actions);
@@ -1772,6 +1773,7 @@ mod tests {
                 views::modals::render_all(ctx, palette, &mut app.state, &mut actions);
                 views::team_secrets::render_form(ctx, palette, &mut app.state);
                 views::team_git::render(ctx, palette, &mut app.state);
+                views::team_merge::render(ctx, palette, &mut app.state);
             });
         }
     }

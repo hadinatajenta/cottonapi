@@ -9,6 +9,7 @@ use crate::error::TeamResult;
 
 pub use keychain::KeychainStore;
 pub use local::{load_local_overrides, local_overrides_path, save_local_overrides, LocalOverrides};
+pub(crate) use store::write_private_file;
 pub use store::{
     account_name, secrets_file_path, FileStore, LayeredStore, SecretStore, KEYCHAIN_SERVICE,
 };

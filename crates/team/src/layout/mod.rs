@@ -9,7 +9,7 @@ mod write;
 
 pub use read::read_collection;
 pub use slug::{is_safe_slug, slugify};
-pub use write::write_collection;
+pub use write::{write_collection, write_collection_over};
 
 pub const LAYOUT_VERSION: u32 = 1;
 

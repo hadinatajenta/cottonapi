@@ -1,4 +1,7 @@
-use super::{is_safe_slug, read_collection, slugify, write_collection, CollectionManifest};
+use super::{
+    is_safe_slug, read_collection, slugify, write_collection, write_collection_over,
+    CollectionManifest,
+};
 use crate::error::TeamError;
 use crate::new_id;
 use cottonapi_core::{
@@ -1025,6 +1028,188 @@ fn write_collection_round_trip_with_secret_names() {
         .expect("request secret");
     assert!(request_secret.secret);
     assert_eq!(request_secret.value, "");
+}
+
+#[test]
+fn overwrite_updates_and_removes_stale_requests() {
+    let target = TempTarget::new("overwrite-stale-requests");
+    let mut collection = Collection::new("Overwrite");
+    collection
+        .root
+        .items
+        .push(Item::Request(Box::new(Request::new(
+            "Alpha",
+            Method::new("GET"),
+            "https://api.example.test/alpha",
+        ))));
+    collection
+        .root
+        .items
+        .push(Item::Request(Box::new(Request::new(
+            "Bravo",
+            Method::new("GET"),
+            "https://api.example.test/bravo",
+        ))));
+
+    write_to(&target, &mut collection);
+
+    let mut updated = collection.clone();
+    let Item::Request(alpha) = &mut updated.root.items[0] else {
+        panic!("expected request");
+    };
+    alpha.url = String::from("https://api.example.test/alpha-v2");
+    updated.root.items.remove(1);
+    updated.root.items.push(Item::Request(Box::new(Request::new(
+        "Charlie",
+        Method::new("POST"),
+        "https://api.example.test/charlie",
+    ))));
+
+    write_collection_over(&mut updated, target.path()).expect("overwrite collection");
+
+    assert_eq!(
+        read_collection(target.path()).expect("read overwritten collection"),
+        updated
+    );
+    assert!(!target.path().join("bravo.req.json").exists());
+    assert!(target.path().join("charlie.req.json").is_file());
+}
+
+#[test]
+fn overwrite_refuses_non_team_directory() {
+    let target = TempTarget::new("overwrite-non-team");
+    fs::create_dir_all(target.path()).expect("create target");
+    fs::write(target.path().join("foreign.txt"), "keep").expect("write foreign");
+    let mut collection = sample_collection();
+
+    let error =
+        write_collection_over(&mut collection, target.path()).expect_err("missing manifest");
+
+    assert!(matches!(error, TeamError::InvalidPath(_)));
+    assert_eq!(
+        fs::read_to_string(target.path().join("foreign.txt")).expect("read foreign"),
+        "keep"
+    );
+}
+
+#[test]
+fn overwrite_keeps_git_and_local_state() {
+    let target = TempTarget::new("overwrite-local-state");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(target.path().join(".git")).expect("create git");
+    fs::write(target.path().join(".git/marker"), "git-data").expect("write git marker");
+    fs::create_dir_all(target.path().join(".cottonapi")).expect("create local state");
+    fs::write(target.path().join(".cottonapi/secrets.local.json"), "{}\n")
+        .expect("write local state");
+
+    let mut updated = collection.clone();
+    updated.root.items.clear();
+    write_collection_over(&mut updated, target.path()).expect("overwrite collection");
+
+    assert_eq!(
+        fs::read_to_string(target.path().join(".git/marker")).expect("read git marker"),
+        "git-data"
+    );
+    assert_eq!(
+        fs::read_to_string(target.path().join(".cottonapi/secrets.local.json"))
+            .expect("read local state"),
+        "{}\n"
+    );
+}
+
+#[test]
+fn overwrite_keeps_unrelated_repository_files() {
+    let target = TempTarget::new("overwrite-unrelated");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::write(target.path().join("README.md"), "# Docs\n").expect("write readme");
+    fs::create_dir_all(target.path().join("docs")).expect("create docs");
+    fs::write(target.path().join("docs/notes.md"), "notes\n").expect("write notes");
+
+    let mut updated = collection.clone();
+    updated.root.items.clear();
+    write_collection_over(&mut updated, target.path()).expect("overwrite collection");
+
+    assert_eq!(
+        fs::read_to_string(target.path().join("README.md")).expect("read readme"),
+        "# Docs\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.path().join("docs/notes.md")).expect("read notes"),
+        "notes\n"
+    );
+    assert!(!target.path().join("auth").exists());
+    assert!(target.path().join("environments").is_dir());
+}
+
+#[test]
+fn overwrite_keeps_unrelated_req_json_files() {
+    let target = TempTarget::new("overwrite-unrelated-requests");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(target.path().join("docs")).expect("create docs");
+    fs::write(
+        target.path().join("docs/example.req.json"),
+        "{\"name\":\"example\"}\n",
+    )
+    .expect("write docs request");
+    fs::create_dir_all(target.path().join("archive")).expect("create archive");
+    fs::write(
+        target.path().join("archive/old.req.json"),
+        "{\"name\":\"old\"}\n",
+    )
+    .expect("write archive request");
+
+    write_collection_over(&mut collection, target.path()).expect("overwrite collection");
+
+    assert_eq!(
+        fs::read_to_string(target.path().join("docs/example.req.json")).expect("read docs request"),
+        "{\"name\":\"example\"}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.path().join("archive/old.req.json"))
+            .expect("read archive request"),
+        "{\"name\":\"old\"}\n"
+    );
+}
+
+#[test]
+fn overwrite_keeps_unrelated_empty_directories() {
+    let target = TempTarget::new("overwrite-unrelated-directories");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(target.path().join("scratch")).expect("create scratch");
+    fs::create_dir_all(target.path().join("docs/empty")).expect("create docs empty");
+
+    write_collection_over(&mut collection, target.path()).expect("overwrite collection");
+
+    assert!(target.path().join("scratch").is_dir());
+    assert!(target.path().join("docs/empty").is_dir());
+}
+
+#[test]
+fn overwrite_still_removes_stale_layout_folders() {
+    let target = TempTarget::new("overwrite-stale-folders");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::create_dir_all(target.path().join("docs")).expect("create docs");
+    fs::write(target.path().join("docs/notes.md"), "notes\n").expect("write notes");
+
+    let mut updated = collection.clone();
+    updated.root.items.clear();
+    write_collection_over(&mut updated, target.path()).expect("overwrite collection");
+
+    assert!(!target.path().join("auth").exists());
+    assert_eq!(
+        fs::read_to_string(target.path().join("docs/notes.md")).expect("read notes"),
+        "notes\n"
+    );
 }
 
 fn request_from(item: &Item) -> &Request {
