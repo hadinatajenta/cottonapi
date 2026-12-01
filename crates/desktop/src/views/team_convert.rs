@@ -3,6 +3,9 @@ use std::path::Path;
 use cottonapi_core::Collection;
 use cottonapi_team::convert::{convert_collection, ConvertOptions, GitInit};
 use cottonapi_team::layout::read_collection;
+use cottonapi_team::secrets::{
+    clear_secret_values, collect_secret_entries, store_secret_entries, LayeredStore,
+};
 
 use crate::state::CollectionEntry;
 
@@ -24,11 +27,33 @@ fn convert_entry(entry: &mut CollectionEntry, target: &Path) -> Result<String, S
         GitInit::Failed(message) => format!("git setup failed: {message}"),
     };
 
-    Ok(format!(
+    let mut message = format!(
         "Converted `{}` to a team collection at {} ({git_status})",
         entry.collection.name,
         target.display()
-    ))
+    );
+
+    if !collect_secret_entries(&entry.collection).is_empty() {
+        let store = LayeredStore::open(target);
+        match store_secret_entries(&entry.collection, &store, &collection_id(entry)) {
+            Ok(saved_count) => {
+                clear_secret_values(&mut entry.collection);
+                message.push_str(&format!("; {saved_count} secret values saved"));
+            }
+            Err(error) => {
+                message.push_str(&format!("; secret store failed: {error}"));
+            }
+        }
+    }
+
+    Ok(message)
+}
+
+fn collection_id(entry: &CollectionEntry) -> String {
+    match entry.collection.root.id.as_deref() {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => entry.id.clone(),
+    }
 }
 
 pub fn refresh_team_collection(path: &Path) -> Result<Collection, String> {

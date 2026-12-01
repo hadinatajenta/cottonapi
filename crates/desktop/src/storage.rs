@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cottonapi_core::Environment;
+use cottonapi_team::secrets::clear_secret_values;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
@@ -53,7 +54,14 @@ pub fn default_workspace_path() -> PathBuf {
 }
 
 pub fn save_workspace(state: &WorkspaceState, path: &Path) -> Result<(), String> {
-    let workspaces = state.snapshot_workspaces();
+    let mut workspaces = state.snapshot_workspaces();
+    for workspace in &mut workspaces {
+        for entry in &mut workspace.collections {
+            if entry.source_kind == "team" {
+                clear_secret_values(&mut entry.collection);
+            }
+        }
+    }
     let active_workspace_idx = state.active_workspace_idx.min(workspaces.len().saturating_sub(1));
     let persisted = PersistedWorkspace {
         collections: Vec::new(),
@@ -148,9 +156,30 @@ pub fn apply_persisted(state: &mut WorkspaceState, mut persisted: PersistedWorks
 mod tests {
     use super::{apply_persisted, load_workspace, save_workspace};
     use crate::state::{AppTheme, SplitOrientation, WorkspaceState};
-    use cottonapi_core::{Environment, Method, Request, Variable};
+    use cottonapi_core::{Collection, Environment, Method, Request, Variable};
     use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn secret_variable(name: &str, value: &str) -> Variable {
+        Variable {
+            name: name.to_string(),
+            value: value.to_string(),
+            enabled: true,
+            expression: false,
+            secret: true,
+        }
+    }
+
+    fn temp_workspace_path(label: &str) -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cottonapi-{label}-{nanos}"));
+        let path = dir.join("workspace.json");
+        (dir, path)
+    }
 
     #[test]
     fn round_trips_nested_collections_and_environments() {
@@ -294,5 +323,53 @@ mod tests {
         assert_eq!(restored.collections[0].collection.name, "arctic");
         assert_eq!(restored.standalone_environments.len(), 1);
         assert_eq!(restored.active_env.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn save_workspace_redacts_team_collection_secrets() {
+        let (dir, path) = temp_workspace_path("redact-team-secrets");
+
+        let mut ws = WorkspaceState::new();
+        let mut team = Collection::new("Team");
+        team.root
+            .variables
+            .push(secret_variable("team_token", "team-secret-value"));
+        ws.add_collection(team, Some(PathBuf::from("/tmp/team-repo")), "team");
+
+        let mut local = Collection::new("Local");
+        local
+            .root
+            .variables
+            .push(Variable::new("local_token", "local-value"));
+        ws.add_collection(local, None, "workspace");
+
+        save_workspace(&ws, &path).expect("save workspace");
+        let raw = fs::read_to_string(&path).expect("read workspace file");
+
+        assert!(!raw.contains("team-secret-value"));
+        assert!(raw.contains("local-value"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_workspace_does_not_mutate_state() {
+        let (dir, path) = temp_workspace_path("save-keeps-state");
+
+        let mut ws = WorkspaceState::new();
+        let mut team = Collection::new("Team");
+        team.root
+            .variables
+            .push(secret_variable("team_token", "team-secret-value"));
+        ws.add_collection(team, Some(PathBuf::from("/tmp/team-repo")), "team");
+
+        save_workspace(&ws, &path).expect("save workspace");
+
+        assert_eq!(
+            ws.collections[0].collection.root.variables[0].value,
+            "team-secret-value"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

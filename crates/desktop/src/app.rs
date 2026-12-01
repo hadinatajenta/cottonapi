@@ -673,14 +673,15 @@ impl CottonApiApp {
                     .set_toast(ToastTone::Warning, "Enter a request URL before sending");
                 return;
             }
-            let exec_ctx = match views::team_secrets::execution_context_for_tab(&self.state, tab) {
-                Ok(exec_ctx) => exec_ctx,
-                Err(error) => {
-                    self.state.set_toast(ToastTone::Error, error);
-                    return;
-                }
-            };
-            (tab.id, tab.request.clone(), exec_ctx)
+            let (req, exec_ctx) =
+                match views::team_secrets::request_and_context_for_tab(&self.state, tab) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.state.set_toast(ToastTone::Error, error);
+                        return;
+                    }
+                };
+            (tab.id, req, exec_ctx)
         };
 
         self.request_gen += 1;

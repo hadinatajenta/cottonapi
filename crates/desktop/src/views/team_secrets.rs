@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use cottonapi_core::{Collection, Folder, Item};
+use cottonapi_core::{Collection, Folder, Item, Request};
 use cottonapi_engine::ExecutionContext;
 use cottonapi_team::resolve::resolve_collection;
 use cottonapi_team::secrets::{
-    collect_secret_requirements, load_local_overrides, local_overrides_path, LayeredStore,
-    SecretEntry, SecretScope, SecretStore,
+    clear_secret_values, collect_secret_requirements, load_local_overrides, local_overrides_path,
+    LayeredStore, SecretEntry, SecretScope, SecretStore,
 };
 use eframe::egui;
 
@@ -49,29 +49,33 @@ pub fn resolved_for_entry(
     }
 }
 
-pub fn execution_context_for_tab(
+pub fn request_and_context_for_tab(
     state: &WorkspaceState,
     tab: &RequestTabState,
-) -> Result<ExecutionContext, String> {
+) -> Result<(Request, ExecutionContext), String> {
     let Some(reference) = &tab.source else {
-        return Ok(state.execution_context_for_tab(tab));
+        return Ok((tab.request.clone(), state.execution_context_for_tab(tab)));
     };
     let Some(entry) = state.collections.get(reference.collection_idx) else {
-        return Ok(state.execution_context_for_tab(tab));
+        return Ok((tab.request.clone(), state.execution_context_for_tab(tab)));
     };
     if repository(entry).is_none() {
-        return Ok(state.execution_context_for_tab(tab));
+        return Ok((tab.request.clone(), state.execution_context_for_tab(tab)));
     }
 
     let resolved = resolved_for_entry(entry, state.active_env.as_deref())?;
+    let resolved_request = request_at_path(&resolved.root, &reference.path);
+    let request = merge_request_with_resolved(&tab.request, resolved_request);
+
     let ancestor_path = &reference.path[..reference.path.len().saturating_sub(1)];
     let ancestors = collect_folder_ancestors(&resolved.root, ancestor_path);
-
-    Ok(ExecutionContext::from_collection_path(
+    let context = ExecutionContext::from_collection_path(
         &resolved,
         &ancestors,
         state.active_env.as_deref(),
-    ))
+    );
+
+    Ok((request, context))
 }
 
 pub fn collection_for_run(
@@ -114,6 +118,34 @@ fn collect_folder_ancestors<'a>(root: &'a Folder, path: &[usize]) -> Vec<&'a Fol
     ancestors
 }
 
+fn request_at_path<'a>(root: &'a Folder, path: &[usize]) -> Option<&'a Request> {
+    let (&item_index, parent_path) = path.split_last()?;
+    let mut current = root;
+
+    for &index in parent_path {
+        let Some(Item::Folder(folder)) = current.items.get(index) else {
+            return None;
+        };
+        current = folder;
+    }
+
+    match current.items.get(item_index)? {
+        Item::Request(request) => Some(request),
+        Item::Folder(_) => None,
+    }
+}
+
+fn merge_request_with_resolved(tab_request: &Request, resolved: Option<&Request>) -> Request {
+    let mut request = tab_request.clone();
+
+    if let Some(resolved) = resolved {
+        request.variables = resolved.variables.clone();
+        request.post_response_variables = resolved.post_response_variables.clone();
+    }
+
+    request
+}
+
 #[derive(Clone, Default)]
 struct SecretFormState {
     open: bool,
@@ -136,10 +168,15 @@ pub fn open_form(ctx: &egui::Context, collection_idx: usize, state: &mut Workspa
         return;
     }
 
+    let values = collect_secret_requirements(&entry.collection)
+        .into_iter()
+        .map(|requirement| requirement.value)
+        .collect();
+
     let form = SecretFormState {
         open: true,
         collection_idx,
-        values: Vec::new(),
+        values,
         error: None,
     };
     ctx.data_mut(|data| data.insert_temp(form_state_id(), form));
@@ -244,6 +281,9 @@ pub fn render_form(ctx: &egui::Context, palette: Palette, state: &mut WorkspaceS
             Ok(saved_count) => {
                 form.open = false;
                 form.error = None;
+                if let Some(entry) = state.collections.get_mut(form.collection_idx) {
+                    clear_secret_values(&mut entry.collection);
+                }
                 state.set_toast(
                     ToastTone::Success,
                     format!("Saved {saved_count} secret values"),
@@ -305,4 +345,52 @@ fn scope_label(scope: &SecretScope) -> String {
 
 fn form_state_id() -> egui::Id {
     egui::Id::new("team_secret_requirements_form")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cottonapi_core::{Body, KeyValue, Method, RawLanguage, Variable};
+
+    #[test]
+    fn merged_request_keeps_tab_edits_and_uses_resolved_variables() {
+        let mut tab_request = Request::new(
+            "Ping",
+            Method::new("POST"),
+            "https://api.example.test/edited",
+        );
+        tab_request
+            .headers
+            .push(KeyValue::new("X-Trace", "edited"));
+        tab_request.body = Body::raw(RawLanguage::Json, "{\"edited\":true}");
+        tab_request
+            .variables
+            .push(Variable::new("tab_only", "tab-value"));
+
+        let mut resolved = Request::new(
+            "Ping",
+            Method::new("GET"),
+            "https://api.example.test/original",
+        );
+        resolved
+            .headers
+            .push(KeyValue::new("X-Resolved", "ignored"));
+        resolved.variables = vec![Variable::new("token", "resolved-secret")];
+        resolved.post_response_variables = vec![Variable::new("session", "resolved-session")];
+
+        let merged = merge_request_with_resolved(&tab_request, Some(&resolved));
+
+        assert_eq!(merged.url, "https://api.example.test/edited");
+        assert_eq!(merged.method, Method::new("POST"));
+        assert_eq!(merged.headers, vec![KeyValue::new("X-Trace", "edited")]);
+        assert_eq!(
+            merged.body,
+            Body::raw(RawLanguage::Json, "{\"edited\":true}")
+        );
+        assert_eq!(merged.variables, resolved.variables);
+        assert_eq!(
+            merged.post_response_variables,
+            resolved.post_response_variables
+        );
+    }
 }

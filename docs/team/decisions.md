@@ -16,6 +16,27 @@ Format: konteks, opsi, pilihan, alasan. Prioritas: keamanan data dan secret, kom
 - Pilihan: crate `ulid` 1.2 dengan feature default.
 - Alasan: format ULID sesuai plan, sumber tersedia offline, tidak menulis kriptografi sendiri.
 
+## D-010: Urutan efektif resolusi variabel
+
+- Konteks: plan menulis urutan `local override → secret → env aktif → collection → folder → request`. Engine yang ada sudah menetapkan `request > folder > collection > environment`; membalik urutan itu akan merusak kompatibilitas dan membuat variabel request kalah dari variabel collection.
+- Opsi: (a) mengikuti urutan plan secara literal dengan request paling lemah, (b) mempertahankan urutan engine dan menempatkan `local override` lalu `secret` di atasnya.
+- Pilihan: efektif `local override > secret > request > folder > collection > environment`.
+- Alasan: kompatibilitas mundur (prioritas 2) dan perilaku yang diharapkan pengguna; secret tetap menang atas nilai file apa pun dan local override menang atas secret, sesuai maksud plan. Diuji oleh `resolve_secret_wins_over_file_values_with_same_name`, `resolve_local_override_wins_over_secret_and_adds_missing_name`, dan `request_variables_override_context_variables`.
+
+## D-011: Nilai secret tidak pernah masuk workspace
+
+- Konteks: `workspace.json` menyimpan snapshot collection; setelah konversi, nilai secret ada di memori dan bisa ikut terserialisasi.
+- Opsi: (a) mengandalkan disiplin memori, (b) meredaksi saat `save_workspace`, (c) menambah flag serialisasi di `CollectionEntry`.
+- Pilihan: konversi menyimpan nilai ke store lalu mengosongkan memori; `save_workspace` juga meredaksi semua entry `source_kind == "team"` pada clone sebelum serialisasi.
+- Alasan: dua lapis pertahanan, tidak mengubah format workspace, dan state di memori tetap utuh untuk sesi berjalan.
+
+## D-012: Request tab team memakai variabel hasil resolusi
+
+- Konteks: `resolve_request` menerapkan variabel request setelah context, sehingga secret request-scoped yang kosong di file akan menimpa nilai dari context bila request tab dipakai apa adanya.
+- Opsi: (a) mengubah engine agar menerapkan secret setelah variabel request, (b) mengganti seluruh `variables` request tab dengan hasil resolusi.
+- Pilihan: gabungkan request tab dengan request hasil resolusi: `variables` dan `post_response_variables` dari hasil resolusi, field lain (URL, method, headers, body, auth) dari tab.
+- Alasan: secret dan local override berlaku, edit tab yang belum disimpan tetap terkirim, dan engine tidak perlu diubah.
+
 ## D-008: Binding Fase 0 memakai `source_path` dan `source_kind`
 
 - Konteks: plan menyebut `CollectionEntry.team: Option<TeamBinding>`, tetapi Fase 0 belum membutuhkan remote/branch dan aturan melarang menambah `state.rs`.

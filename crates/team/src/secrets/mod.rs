@@ -5,6 +5,8 @@ mod store;
 use cottonapi_core::{Collection, Folder, Item, Variable};
 use serde::{Deserialize, Serialize};
 
+use crate::error::TeamResult;
+
 pub use keychain::KeychainStore;
 pub use local::{load_local_overrides, local_overrides_path, save_local_overrides, LocalOverrides};
 pub use store::{
@@ -64,14 +66,31 @@ fn collect_entries(collection: &Collection, include_empty: bool) -> Vec<SecretEn
     entries
 }
 
-pub fn redact_secret_values(collection: &Collection) -> Collection {
-    let mut redacted = collection.clone();
-    redact_folder(&mut redacted.root);
+pub fn store_secret_entries(
+    collection: &Collection,
+    store: &dyn SecretStore,
+    collection_id: &str,
+) -> TeamResult<usize> {
+    let entries = collect_secret_entries(collection);
 
-    for environment in &mut redacted.environments {
-        redact_variables(&mut environment.variables);
+    for entry in &entries {
+        store.set(collection_id, &entry.key, &entry.value)?;
     }
 
+    Ok(entries.len())
+}
+
+pub fn clear_secret_values(collection: &mut Collection) {
+    clear_folder_secret_values(&mut collection.root);
+
+    for environment in &mut collection.environments {
+        clear_variables(&mut environment.variables);
+    }
+}
+
+pub fn redact_secret_values(collection: &Collection) -> Collection {
+    let mut redacted = collection.clone();
+    clear_secret_values(&mut redacted);
     redacted
 }
 
@@ -150,21 +169,21 @@ fn collect_request_entries(
     }
 }
 
-fn redact_folder(folder: &mut Folder) {
-    redact_variables(&mut folder.variables);
+fn clear_folder_secret_values(folder: &mut Folder) {
+    clear_variables(&mut folder.variables);
 
     for item in &mut folder.items {
         match item {
-            Item::Folder(subfolder) => redact_folder(subfolder),
+            Item::Folder(subfolder) => clear_folder_secret_values(subfolder),
             Item::Request(request) => {
-                redact_variables(&mut request.variables);
-                redact_variables(&mut request.post_response_variables);
+                clear_variables(&mut request.variables);
+                clear_variables(&mut request.post_response_variables);
             }
         }
     }
 }
 
-fn redact_variables(variables: &mut [Variable]) {
+fn clear_variables(variables: &mut [Variable]) {
     for variable in variables {
         if variable.secret {
             variable.value = String::new();
@@ -613,5 +632,226 @@ mod tests {
             "env-disabled",
             true,
         );
+    }
+
+    #[test]
+    fn clear_secret_values_clears_all_scopes() {
+        let mut collection = Collection::new("Clear");
+        collection
+            .root
+            .variables
+            .push(secret_variable("root_secret", "root-value"));
+        collection
+            .root
+            .variables
+            .push(Variable::new("root_plain", "root-plain"));
+
+        collection.environments.push(Environment {
+            name: String::from("Dev"),
+            variables: vec![
+                secret_variable("env_secret", "env-value"),
+                disabled_secret("env_disabled", "env-disabled"),
+                Variable::new("env_plain", "env-plain"),
+            ],
+        });
+
+        let mut folder = Folder::new("Auth");
+        folder
+            .variables
+            .push(secret_variable("folder_secret", "folder-value"));
+        folder
+            .variables
+            .push(Variable::new("folder_plain", "folder-plain"));
+
+        let mut request = Request::new(
+            "Login",
+            Method::new("GET"),
+            "https://api.example.test/login",
+        );
+        request
+            .variables
+            .push(secret_variable("request_secret", "request-value"));
+        request
+            .variables
+            .push(Variable::new("request_plain", "request-plain"));
+        request
+            .post_response_variables
+            .push(secret_variable("response_secret", "response-value"));
+        folder.items.push(Item::Request(Box::new(request)));
+        collection.root.items.push(Item::Folder(Box::new(folder)));
+
+        clear_secret_values(&mut collection);
+
+        assert_variable(&collection.root.variables[0], "root_secret", "", true);
+        assert_variable(
+            &collection.root.variables[1],
+            "root_plain",
+            "root-plain",
+            false,
+        );
+
+        let environment = &collection.environments[0];
+        assert_variable(&environment.variables[0], "env_secret", "", true);
+        assert_variable(&environment.variables[1], "env_disabled", "", true);
+        assert_variable(&environment.variables[2], "env_plain", "env-plain", false);
+
+        let Item::Folder(folder) = &collection.root.items[0] else {
+            panic!("expected folder");
+        };
+        assert_variable(&folder.variables[0], "folder_secret", "", true);
+        assert_variable(&folder.variables[1], "folder_plain", "folder-plain", false);
+
+        let Item::Request(request) = &folder.items[0] else {
+            panic!("expected request");
+        };
+        assert_variable(&request.variables[0], "request_secret", "", true);
+        assert_variable(&request.variables[1], "request_plain", "request-plain", false);
+        assert_variable(
+            &request.post_response_variables[0],
+            "response_secret",
+            "",
+            true,
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingStore {
+        entries: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    }
+
+    impl SecretStore for RecordingStore {
+        fn get(&self, collection_id: &str, key: &SecretKey) -> TeamResult<Option<String>> {
+            Ok(self
+                .entries
+                .borrow()
+                .get(&account_name(collection_id, key))
+                .cloned())
+        }
+
+        fn set(&self, collection_id: &str, key: &SecretKey, value: &str) -> TeamResult<()> {
+            self.entries
+                .borrow_mut()
+                .insert(account_name(collection_id, key), value.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, collection_id: &str, key: &SecretKey) -> TeamResult<()> {
+            self.entries
+                .borrow_mut()
+                .remove(&account_name(collection_id, key));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn store_secret_entries_saves_only_filled_values() {
+        let mut collection = Collection::new("Store");
+        collection
+            .root
+            .variables
+            .push(secret_variable("filled", "filled-secret"));
+        collection
+            .root
+            .variables
+            .push(secret_variable("empty", ""));
+        collection
+            .root
+            .variables
+            .push(disabled_secret("disabled", "disabled-secret"));
+        collection
+            .root
+            .variables
+            .push(Variable::new("plain", "plain-value"));
+
+        let store = RecordingStore::default();
+        let saved = store_secret_entries(&collection, &store, "collection-1")
+            .expect("store secret entries");
+
+        assert_eq!(saved, 1);
+
+        let entries = store.entries.borrow();
+        assert_eq!(entries.len(), 1);
+        let filled_key = SecretKey {
+            scope: SecretScope::Collection,
+            name: String::from("filled"),
+        };
+        assert_eq!(
+            entries.get(&account_name("collection-1", &filled_key)),
+            Some(&String::from("filled-secret"))
+        );
+    }
+
+    #[test]
+    fn store_then_clear_then_resolve_restores_values() {
+        use crate::resolve::resolve_collection;
+        use crate::secrets::store::test_support::TempTarget;
+
+        let target = TempTarget::new("secrets-roundtrip");
+        let store = FileStore::new(target.path().join("secrets.local.json"));
+
+        let mut collection = Collection::new("RoundTrip");
+        collection
+            .root
+            .variables
+            .push(secret_variable("root_token", "root-secret"));
+        collection.environments.push(Environment {
+            name: String::from("Dev"),
+            variables: vec![secret_variable("env_token", "env-secret")],
+        });
+
+        let mut folder = Folder::new("Auth");
+        folder
+            .variables
+            .push(secret_variable("folder_token", "folder-secret"));
+        let mut request = Request::new(
+            "Login",
+            Method::new("POST"),
+            "https://api.example.test/login",
+        );
+        request
+            .variables
+            .push(secret_variable("request_token", "request-secret"));
+        request
+            .post_response_variables
+            .push(secret_variable("response_token", "response-secret"));
+        folder.items.push(Item::Request(Box::new(request)));
+        collection.root.items.push(Item::Folder(Box::new(folder)));
+
+        let saved = store_secret_entries(&collection, &store, "collection-1")
+            .expect("store secret entries");
+        assert_eq!(saved, 5);
+
+        clear_secret_values(&mut collection);
+        assert_eq!(collection.root.variables[0].value, "");
+
+        let resolved = resolve_collection(
+            &collection,
+            Some("Dev"),
+            &store,
+            &LocalOverrides::default(),
+            "collection-1",
+        )
+        .expect("resolve collection");
+
+        assert_eq!(resolved.collection.root.variables[0].value, "root-secret");
+        assert_eq!(
+            resolved.collection.environments[0].variables[0].value,
+            "env-secret"
+        );
+
+        let Item::Folder(resolved_folder) = &resolved.collection.root.items[0] else {
+            panic!("expected folder");
+        };
+        assert_eq!(resolved_folder.variables[0].value, "folder-secret");
+
+        let Item::Request(resolved_request) = &resolved_folder.items[0] else {
+            panic!("expected request");
+        };
+        assert_eq!(resolved_request.variables[0].value, "request-secret");
+        assert_eq!(
+            resolved_request.post_response_variables[0].value,
+            "response-secret"
+        );
+        assert!(resolved.missing.is_empty());
     }
 }
