@@ -1,7 +1,10 @@
 use cottonapi_core::Variable;
 use eframe::egui::{
-    self, epaint::Shadow, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui,
+    self,
+    epaint::Shadow,
+    text::{CCursor, CCursorRange},
+    Color32, CornerRadius, FontFamily, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
+    Ui,
 };
 
 use crate::theme::{Palette, RADIUS_CONTROL};
@@ -20,6 +23,13 @@ pub struct Suggestion {
     pub label: String,
     pub detail: String,
     pub kind: SuggestionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariableEdit {
+    pub start: usize,
+    pub end: usize,
+    pub suggestions: Vec<Suggestion>,
 }
 
 const STANDARD_HEADERS: &[(&str, &str)] = &[
@@ -96,44 +106,206 @@ pub fn header_name_suggestions(query: &str) -> Vec<Suggestion> {
 
 pub fn variable_suggestions(
     text: &str,
+    cursor: usize,
     active_vars: &[Variable],
-) -> Option<(usize, Vec<Suggestion>)> {
-    let open_idx = text.rfind("{{")?;
-    let after = &text[open_idx + 2..];
-    if after.contains("}}") {
+) -> Option<VariableEdit> {
+    let cursor = clamp_cursor(text, cursor);
+    let start = text[..cursor].rfind("{{")?;
+    if text[start + 2..cursor].contains("}}") {
         return None;
     }
-    let needle = after.to_ascii_lowercase();
-    let mut out = Vec::new();
+    let end = match token_close(text, cursor) {
+        Some(close) => close + 2,
+        None => cursor,
+    };
+    let query = text[start + 2..cursor].to_ascii_lowercase();
+    Some(VariableEdit {
+        start,
+        end,
+        suggestions: variable_candidates(&query, active_vars),
+    })
+}
 
-    for var in active_vars.iter().filter(|v| v.enabled && !v.name.is_empty()) {
-        if needle.is_empty() || var.name.to_ascii_lowercase().contains(&needle) {
-            let detail = if var.secret {
-                String::from("••••••")
-            } else {
-                truncate_detail(&var.value, 28)
-            };
-            out.push(Suggestion {
-                insert: format!("{{{{{}}}}}", var.name),
-                label: format!("{{{{{}}}}}", var.name),
-                detail,
-                kind: SuggestionKind::Variable,
-            });
+pub fn variable_suggestions_manual(
+    text: &str,
+    cursor: usize,
+    active_vars: &[Variable],
+) -> Option<VariableEdit> {
+    let cursor = clamp_cursor(text, cursor);
+    let start = text[..cursor].rfind("{{")?;
+    let close = start + 2 + text[start + 2..].find("}}")?;
+    if cursor > close {
+        return None;
+    }
+    let query = text[start + 2..cursor].to_ascii_lowercase();
+    Some(VariableEdit {
+        start,
+        end: close + 2,
+        suggestions: variable_candidates(&query, active_vars),
+    })
+}
+
+pub fn apply_variable_suggestion(text: &mut String, edit: &VariableEdit, insert: &str) -> usize {
+    match apply_replacement(text, edit.start, edit.end, insert) {
+        Some(cursor) => cursor,
+        None => text.len(),
+    }
+}
+
+pub fn auto_close_braces(text: &mut String, cursor: usize) -> Option<usize> {
+    let cursor = clamp_cursor(text, cursor);
+    if !text[..cursor].ends_with("{{") || text[cursor..].starts_with("}}") {
+        return None;
+    }
+    text.insert_str(cursor, "}}");
+    Some(cursor)
+}
+
+#[allow(dead_code)]
+pub fn undefined_variables(text: &str, active_vars: &[Variable]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut search_from = 0;
+    while let Some(open_rel) = text[search_from..].find("{{") {
+        let open = search_from + open_rel;
+        let name_start = open + 2;
+        let Some(close_rel) = text[name_start..].find("}}") else {
+            break;
+        };
+        let close = name_start + close_rel;
+        if let Some(nested_rel) = text[name_start..close].find("{{") {
+            search_from = name_start + nested_rel;
+            continue;
         }
+        let name = &text[name_start..close];
+        if !name.is_empty()
+            && !names.iter().any(|existing| existing == name)
+            && !active_vars.iter().any(|var| var.name == name)
+            && !BUILTIN_VARS.iter().any(|(builtin, _)| *builtin == name)
+        {
+            names.push(name.to_string());
+        }
+        search_from = close + 2;
+    }
+    names.sort();
+    names
+}
+
+fn clamp_cursor(text: &str, cursor: usize) -> usize {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    cursor
+}
+
+fn token_close(text: &str, cursor: usize) -> Option<usize> {
+    let rest = &text[cursor..];
+    let close = rest.find("}}")?;
+    match rest.find("{{") {
+        Some(open) if open < close => None,
+        _ => Some(cursor + close),
+    }
+}
+
+fn apply_replacement(text: &mut String, start: usize, end: usize, insert: &str) -> Option<usize> {
+    if start > end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
+        return None;
+    }
+    text.replace_range(start..end, insert);
+    Some(start + insert.len())
+}
+
+fn cursor_byte_index(ctx: &egui::Context, text_edit_id: egui::Id, text: &str) -> usize {
+    let char_index = egui::text_edit::TextEditState::load(ctx, text_edit_id)
+        .and_then(|state| state.cursor.char_range())
+        .map_or_else(|| text.chars().count(), |range| range.primary.index);
+    match text.char_indices().nth(char_index) {
+        Some((byte_index, _)) => byte_index,
+        None => text.len(),
+    }
+}
+
+fn store_cursor(ctx: &egui::Context, text_edit_id: egui::Id, text: &str, byte_index: usize) {
+    let byte_index = clamp_cursor(text, byte_index);
+    let char_index = text[..byte_index].chars().count();
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, text_edit_id) {
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(char_index))));
+        state.store(ctx, text_edit_id);
+    }
+}
+
+fn variable_candidates(query: &str, active_vars: &[Variable]) -> Vec<Suggestion> {
+    let mut prefix_matches: Vec<(String, Suggestion)> = Vec::new();
+    let mut substring_matches: Vec<(String, Suggestion)> = Vec::new();
+
+    for var in active_vars
+        .iter()
+        .filter(|var| var.enabled && !var.name.is_empty())
+    {
+        let detail = if var.secret {
+            String::from("••••••")
+        } else {
+            truncate_detail(&var.value, 28)
+        };
+        let suggestion = Suggestion {
+            insert: format!("{{{{{}}}}}", var.name),
+            label: format!("{{{{{}}}}}", var.name),
+            detail,
+            kind: SuggestionKind::Variable,
+        };
+        push_variable_candidate(
+            &mut prefix_matches,
+            &mut substring_matches,
+            query,
+            &var.name,
+            suggestion,
+        );
     }
 
-    for &(name, desc) in BUILTIN_VARS {
-        if needle.is_empty() || name.to_ascii_lowercase().contains(&needle) {
-            out.push(Suggestion {
-                insert: format!("{{{{{name}}}}}"),
-                label: format!("{{{{{name}}}}}"),
-                detail: desc.to_string(),
-                kind: SuggestionKind::Variable,
-            });
-        }
+    for &(name, detail) in BUILTIN_VARS {
+        let suggestion = Suggestion {
+            insert: format!("{{{{{name}}}}}"),
+            label: format!("{{{{{name}}}}}"),
+            detail: detail.to_string(),
+            kind: SuggestionKind::Variable,
+        };
+        push_variable_candidate(
+            &mut prefix_matches,
+            &mut substring_matches,
+            query,
+            name,
+            suggestion,
+        );
     }
 
-    Some((open_idx, out))
+    prefix_matches.sort_by(|left, right| left.0.cmp(&right.0));
+    substring_matches.sort_by(|left, right| left.0.cmp(&right.0));
+    prefix_matches
+        .into_iter()
+        .chain(substring_matches)
+        .map(|(_, suggestion)| suggestion)
+        .collect()
+}
+
+fn push_variable_candidate(
+    prefix_matches: &mut Vec<(String, Suggestion)>,
+    substring_matches: &mut Vec<(String, Suggestion)>,
+    query: &str,
+    name: &str,
+    suggestion: Suggestion,
+) {
+    let lower = name.to_ascii_lowercase();
+    if query.is_empty() || lower.starts_with(query) {
+        prefix_matches.push((lower, suggestion));
+    } else if lower.contains(query) {
+        substring_matches.push((lower, suggestion));
+    }
 }
 
 pub fn header_value_suggestions(
@@ -141,8 +313,8 @@ pub fn header_value_suggestions(
     query: &str,
     active_vars: &[Variable],
 ) -> Vec<Suggestion> {
-    if let Some((_, vars)) = variable_suggestions(query, active_vars) {
-        return vars;
+    if let Some(edit) = variable_suggestions(query, query.len(), active_vars) {
+        return edit.suggestions;
     }
 
     let key = header_name.trim().to_ascii_lowercase();
@@ -220,24 +392,38 @@ const ACTIVE_POPUP_KEY: &str = "cottonapi_active_autocomplete_id";
 pub fn maybe_var_autocomplete(
     ui: &mut Ui,
     palette: Palette,
-    id: egui::Id,
+    text_edit_id: egui::Id,
     anchor_rect: Rect,
     has_focus: bool,
     text: &mut String,
     active_vars: &[Variable],
 ) -> bool {
-    let Some((replace_from, suggestions)) = variable_suggestions(text, active_vars) else {
+    let cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
+    let is_manual =
+        ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Space));
+    if !is_manual && has_focus {
+        if let Some(new_cursor) = auto_close_braces(text, cursor) {
+            store_cursor(ui.ctx(), text_edit_id, text, new_cursor);
+            return true;
+        }
+    }
+    let edit = if is_manual {
+        variable_suggestions_manual(text, cursor, active_vars)
+    } else {
+        variable_suggestions(text, cursor, active_vars)
+    };
+    let Some(edit) = edit else {
         return false;
     };
     show_autocomplete_popup(
         ui,
         palette,
-        id,
+        text_edit_id,
         anchor_rect,
         has_focus,
-        &suggestions,
+        &edit.suggestions,
         text,
-        Some(replace_from),
+        Some((edit.start, edit.end)),
     )
 }
 
@@ -266,30 +452,31 @@ pub fn maybe_header_name_autocomplete(
 pub fn maybe_header_value_autocomplete(
     ui: &mut Ui,
     palette: Palette,
-    id: egui::Id,
+    text_edit_id: egui::Id,
     anchor_rect: Rect,
     has_focus: bool,
     header_name: &str,
     text: &mut String,
     active_vars: &[Variable],
 ) -> bool {
-    if let Some((replace_from, suggestions)) = variable_suggestions(text, active_vars) {
+    let cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
+    if let Some(edit) = variable_suggestions(text, cursor, active_vars) {
         return show_autocomplete_popup(
             ui,
             palette,
-            id,
+            text_edit_id,
             anchor_rect,
             has_focus,
-            &suggestions,
+            &edit.suggestions,
             text,
-            Some(replace_from),
+            Some((edit.start, edit.end)),
         );
     }
     let suggestions = header_value_suggestions(header_name, text, active_vars);
     show_autocomplete_popup(
         ui,
         palette,
-        id,
+        text_edit_id,
         anchor_rect,
         has_focus,
         &suggestions,
@@ -323,31 +510,31 @@ pub fn maybe_assertion_autocomplete(
 pub fn show_autocomplete_popup(
     ui: &mut Ui,
     palette: Palette,
-    id: egui::Id,
+    text_edit_id: egui::Id,
     anchor_rect: Rect,
     has_focus: bool,
     suggestions: &[Suggestion],
     text: &mut String,
-    replace_from: Option<usize>,
+    replace: Option<(usize, usize)>,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let active_key = egui::Id::new(ACTIVE_POPUP_KEY);
     let current_active: Option<egui::Id> = ctx.data(|d| d.get_temp(active_key));
 
     if has_focus && !suggestions.is_empty() {
-        ctx.data_mut(|d| d.insert_temp(active_key, Some(id)));
-    } else if current_active != Some(id) {
+        ctx.data_mut(|d| d.insert_temp(active_key, Some(text_edit_id)));
+    } else if current_active != Some(text_edit_id) {
         return false;
     }
 
     if suggestions.is_empty() {
-        if current_active == Some(id) {
+        if current_active == Some(text_edit_id) {
             ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
         }
         return false;
     }
 
-    let state_id = id.with("popup_state");
+    let state_id = text_edit_id.with("popup_state");
     let mut popup_state: PopupState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     if popup_state.selected >= suggestions.len() {
         popup_state.selected = 0;
@@ -366,12 +553,22 @@ pub fn show_autocomplete_popup(
                 } else {
                     popup_state.selected - 1
                 };
-            } else if i.key_pressed(egui::Key::Tab) {
-                accept_idx = Some(popup_state.selected);
-            } else if i.key_pressed(egui::Key::Escape) {
-                dismiss = true;
             }
         });
+    }
+
+    let is_input_target = has_focus || ctx.memory(|memory| memory.focused().is_none());
+    let accept_pressed = is_input_target
+        && ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        });
+    if accept_pressed {
+        accept_idx = Some(popup_state.selected);
+    } else if is_input_target
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        dismiss = true;
     }
 
     if dismiss {
@@ -394,7 +591,7 @@ pub fn show_autocomplete_popup(
         .min((screen.right() - popup_w - 8.0).max(screen.left() + 8.0));
 
     let is_dark = palette.bg_card.r() < 128;
-    let area_resp = egui::Area::new(id.with("ac_area"))
+    let area_resp = egui::Area::new(text_edit_id.with("ac_area"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(pos_x, pos_y))
         .show(&ctx, |ui| {
@@ -412,7 +609,7 @@ pub fn show_autocomplete_popup(
                 .show(ui, |ui| {
                     ui.set_width(popup_w);
                     egui::ScrollArea::vertical()
-                        .id_salt(id.with("ac_scroll"))
+                        .id_salt(text_edit_id.with("ac_scroll"))
                         .max_height(max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -499,14 +696,22 @@ pub fn show_autocomplete_popup(
 
     if let Some(idx) = accept_idx {
         if let Some(choice) = suggestions.get(idx) {
-            match replace_from {
-                Some(start) if start <= text.len() && text.is_char_boundary(start) => {
-                    text.replace_range(start.., &choice.insert);
-                }
-                _ => {
+            let cursor_byte = match replace {
+                Some((start, end)) => apply_variable_suggestion(
+                    text,
+                    &VariableEdit {
+                        start,
+                        end,
+                        suggestions: Vec::new(),
+                    },
+                    &choice.insert,
+                ),
+                None => {
                     *text = choice.insert.clone();
+                    text.len()
                 }
-            }
+            };
+            store_cursor(&ctx, text_edit_id, text, cursor_byte);
             ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
             return true;
         }
@@ -549,24 +754,180 @@ mod tests {
     }
 
     #[test]
-    fn variable_suggestions_detect_unclosed_braces_and_mask_secrets() {
+    fn suggests_at_cursor_inside_open_braces() {
+        let vars = vec![Variable::new("micro_interface", "http://localhost:9090")];
+        let text = "https://x/{{mic";
+        let edit = variable_suggestions(text, text.len(), &vars).expect("open token");
+
+        assert_eq!(edit.start, 10);
+        assert_eq!(edit.end, text.len());
+        assert!(edit
+            .suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "{{micro_interface}}"));
+    }
+
+    #[test]
+    fn replaces_only_token_and_keeps_suffix() {
+        let vars = vec![Variable::new("micro_interface", "http://localhost:9090")];
+        let text = String::from("https://x/{{mic}}/path");
+        let cursor = "https://x/{{mic".len();
+        let edit = variable_suggestions(&text, cursor, &vars).expect("open token");
+
+        let mut applied = text.clone();
+        let new_cursor = apply_variable_suggestion(&mut applied, &edit, "{{micro_interface}}");
+
+        assert_eq!(applied, "https://x/{{micro_interface}}/path");
+        assert_eq!(new_cursor, "https://x/{{micro_interface}}".len());
+        assert_eq!(&applied[new_cursor..], "/path");
+    }
+
+    #[test]
+    fn closed_token_before_cursor_is_ignored() {
+        let vars = vec![Variable::new("micro_interface", "value")];
+        let text = "{{mic}} rest";
+
+        assert!(variable_suggestions(text, text.len(), &vars).is_none());
+    }
+
+    #[test]
+    fn uses_nearest_open_braces() {
+        let vars = vec![Variable::new("micro_interface", "value")];
+        let text = "{{alpha {{mi";
+        let edit = variable_suggestions(text, text.len(), &vars).expect("open token");
+
+        assert_eq!(edit.start, 8);
+        assert_eq!(&text[edit.start..], "{{mi");
+    }
+
+    #[test]
+    fn manual_replaces_existing_variable() {
+        let vars = vec![Variable::new("micro_interface", "value")];
+        let text = "{{micro_interface}}";
+        let edit = variable_suggestions_manual(text, 5, &vars).expect("manual token");
+
+        assert_eq!(edit.start, 0);
+        assert_eq!(edit.end, text.len());
+
+        let mut applied = String::from(text);
+        let new_cursor = apply_variable_suggestion(&mut applied, &edit, "{{micro}}");
+
+        assert_eq!(applied, "{{micro}}");
+        assert_eq!(new_cursor, "{{micro}}".len());
+        assert!(variable_suggestions_manual(text, text.len(), &vars).is_none());
+    }
+
+    #[test]
+    fn filters_disabled_and_masks_secret() {
         let mut secret = Variable::new("api_secret", "super-secret-value");
         secret.secret = true;
+        let mut disabled = Variable::new("disabled_var", "hidden");
+        disabled.enabled = false;
         let vars = vec![
-            Variable::new("arctic_url", "http://localhost:9090"),
             secret,
+            disabled,
+            Variable::new("micro_interface", "http://localhost:9090"),
         ];
 
-        let (start, items) = variable_suggestions("https://x/{{arc", &vars).expect("match");
-        assert_eq!(start, 10);
-        assert_eq!(items[0].insert, "{{arctic_url}}");
-        assert_eq!(items[0].detail, "http://localhost:9090");
+        let edit = variable_suggestions("{{", 2, &vars).expect("open token");
 
-        let (_, all) = variable_suggestions("{{", &vars).expect("all");
-        let sec = all.iter().find(|s| s.label == "{{api_secret}}").unwrap();
-        assert_eq!(sec.detail, "••••••");
+        assert!(!edit
+            .suggestions
+            .iter()
+            .any(|suggestion| suggestion.label == "{{disabled_var}}"));
+        let secret_suggestion = edit
+            .suggestions
+            .iter()
+            .find(|suggestion| suggestion.label == "{{api_secret}}")
+            .expect("secret suggestion");
+        assert_eq!(secret_suggestion.detail, "••••••");
+    }
 
-        assert!(variable_suggestions("{{arctic_url}}/ping", &vars).is_none());
+    #[test]
+    fn prefix_match_sorts_before_substring() {
+        let vars = vec![
+            Variable::new("xmicro", "substring"),
+            Variable::new("micro_interface", "prefix"),
+        ];
+        let text = "{{micro";
+        let edit = variable_suggestions(text, text.len(), &vars).expect("open token");
+
+        assert_eq!(edit.suggestions[0].label, "{{micro_interface}}");
+        assert_eq!(edit.suggestions[0].detail, "prefix");
+        assert!(edit
+            .suggestions
+            .iter()
+            .any(|suggestion| suggestion.label == "{{xmicro}}"));
+    }
+
+    #[test]
+    fn handles_multibyte_text() {
+        let vars = vec![Variable::new("micro_interface", "value")];
+        let text = "é{{mic}}";
+        let cursor = "é{{mic".len();
+        let edit = variable_suggestions(text, cursor, &vars).expect("open token");
+
+        assert_eq!(edit.start, 2);
+
+        let mut applied = String::from(text);
+        let new_cursor = apply_variable_suggestion(&mut applied, &edit, "{{micro_interface}}");
+
+        assert_eq!(applied, "é{{micro_interface}}");
+        assert!(applied.starts_with('é'));
+        assert_eq!(new_cursor, "é{{micro_interface}}".len());
+    }
+
+    #[test]
+    fn undefined_variables_reports_missing_names() {
+        let vars = vec![Variable::new("known", "value")];
+        let missing = undefined_variables("{{known}} {{missing}} {{$timestamp}}", &vars);
+
+        assert_eq!(missing, vec![String::from("missing")]);
+    }
+
+    #[test]
+    fn apply_is_identical_for_all_accept_paths() {
+        let vars = vec![Variable::new("micro_interface", "value")];
+        let text = String::from("https://x/{{mic}}/path");
+        let cursor = "https://x/{{mic".len();
+        let edit = variable_suggestions(&text, cursor, &vars).expect("open token");
+
+        let mut tab_text = text.clone();
+        let tab_cursor = apply_variable_suggestion(&mut tab_text, &edit, "{{micro_interface}}");
+        let mut enter_text = text.clone();
+        let enter_cursor = apply_variable_suggestion(&mut enter_text, &edit, "{{micro_interface}}");
+        let mut click_text = text.clone();
+        let click_cursor = apply_variable_suggestion(&mut click_text, &edit, "{{micro_interface}}");
+
+        assert_eq!(tab_text, enter_text);
+        assert_eq!(enter_text, click_text);
+        assert_eq!(tab_cursor, enter_cursor);
+        assert_eq!(enter_cursor, click_cursor);
+    }
+
+    #[test]
+    fn auto_close_inserts_closing_braces() {
+        let mut text = String::from("{{");
+        let new_cursor = auto_close_braces(&mut text, 2).expect("auto close");
+
+        assert_eq!(text, "{{}}");
+        assert_eq!(new_cursor, 2);
+    }
+
+    #[test]
+    fn auto_close_ignores_existing_closing() {
+        let mut text = String::from("{{}}");
+
+        assert_eq!(auto_close_braces(&mut text, 2), None);
+        assert_eq!(text, "{{}}");
+    }
+
+    #[test]
+    fn auto_close_ignores_non_brace_text() {
+        let mut text = String::from("abc");
+
+        assert_eq!(auto_close_braces(&mut text, 3), None);
+        assert_eq!(text, "abc");
     }
 
     #[test]

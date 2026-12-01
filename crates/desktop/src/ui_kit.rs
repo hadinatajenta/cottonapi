@@ -929,7 +929,7 @@ pub fn kv_table(
                 && maybe_header_name_autocomplete(
                     ui,
                     palette,
-                    key_id.with("ac"),
+                    key_resp.id,
                     cols[1],
                     key_resp.has_focus(),
                     &mut row.name,
@@ -963,7 +963,7 @@ pub fn kv_table(
                     if maybe_header_value_autocomplete(
                         ui,
                         palette,
-                        val_id.with("ac"),
+                        val_resp.id,
                         cols[2],
                         val_resp.has_focus(),
                         &row.name,
@@ -977,7 +977,7 @@ pub fn kv_table(
                     if maybe_var_autocomplete(
                         ui,
                         palette,
-                        val_id.with("ac"),
+                        val_resp.id,
                         cols[2],
                         val_resp.has_focus(),
                         &mut row.value,
@@ -1055,7 +1055,7 @@ pub fn kv_table(
             maybe_header_name_autocomplete(
                 ui,
                 palette,
-                g_key_id.with("ac"),
+                g_key_resp.id,
                 gcols[1],
                 g_key_resp.has_focus(),
                 &mut ghost_key,
@@ -1078,7 +1078,7 @@ pub fn kv_table(
             maybe_var_autocomplete(
                 ui,
                 palette,
-                g_val_id.with("ac"),
+                g_val_resp.id,
                 gcols[2],
                 g_val_resp.has_focus(),
                 &mut ghost_val,
@@ -1088,7 +1088,7 @@ pub fn kv_table(
             maybe_header_value_autocomplete(
                 ui,
                 palette,
-                g_val_id.with("ac"),
+                g_val_resp.id,
                 gcols[2],
                 g_val_resp.has_focus(),
                 &ghost_key,

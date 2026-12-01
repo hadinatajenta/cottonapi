@@ -366,7 +366,6 @@ fn render_collection_auth(
         }
         Auth::Bearer { token } => {
             field_label(ui, palette, "Token");
-            let id = ui.make_persistent_id(("col_auth_bearer", tab_id));
             let resp = password_input(
                 ui,
                 palette,
@@ -380,7 +379,7 @@ fn render_collection_auth(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    id.with("ac"),
+                    resp.id,
                     resp.rect,
                     resp.has_focus(),
                     token,
@@ -392,7 +391,6 @@ fn render_collection_auth(
         }
         Auth::Basic { username, password } => {
             field_label(ui, palette, "Username");
-            let u_id = ui.make_persistent_id(("col_auth_user", tab_id));
             let u_resp = styled_text_input(
                 ui,
                 palette,
@@ -405,7 +403,7 @@ fn render_collection_auth(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    u_id.with("ac"),
+                    u_resp.id,
                     u_resp.rect,
                     u_resp.has_focus(),
                     username,
@@ -416,7 +414,6 @@ fn render_collection_auth(
             }
             ui.add_space(8.0);
             field_label(ui, palette, "Password");
-            let p_id = ui.make_persistent_id(("col_auth_pass", tab_id));
             let p_resp = password_input(
                 ui,
                 palette,
@@ -430,7 +427,7 @@ fn render_collection_auth(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    p_id.with("ac"),
+                    p_resp.id,
                     p_resp.rect,
                     p_resp.has_focus(),
                     password,

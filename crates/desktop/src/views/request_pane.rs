@@ -52,7 +52,7 @@ pub fn render(
             RequestTab::Headers => render_headers_tab(ui, palette, tab, active_vars),
             RequestTab::Body => render_body_tab(ui, palette, is_dark, tab, active_vars),
             RequestTab::Auth => render_auth_tab(ui, palette, tab, active_vars),
-            RequestTab::Script => render_script_tab(ui, palette, tab),
+            RequestTab::Script => render_script_tab(ui, palette, tab, active_vars),
             RequestTab::Assertions => render_assertions_tab(ui, palette, tab),
             RequestTab::Docs => render_docs_tab(ui, palette, tab),
         });
@@ -215,7 +215,6 @@ fn render_request_bar(
                     let job = highlight_template_vars(string, font, palette, text_color);
                     ui.fonts(|f| f.layout_job(job))
                 };
-                let url_id = ui.make_persistent_id(("req_url", tab.id));
                 let url_resp = ui.add_sized(
                     egui::vec2(url_w, 26.0),
                     egui::TextEdit::singleline(&mut tab.request.url)
@@ -235,7 +234,7 @@ fn render_request_bar(
                 if maybe_var_autocomplete(
                     ui,
                     palette,
-                    url_id.with("ac"),
+                    url_resp.id,
                     url_resp.rect,
                     url_resp.has_focus(),
                     &mut tab.request.url,
@@ -788,17 +787,26 @@ fn render_body_tab(
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     let inner_w = (avail_w - 18.0).max(160.0);
-                    if ui
-                        .add_sized(
-                            egui::vec2(inner_w, editor_min_h),
-                            egui::TextEdit::multiline(content)
-                                .id_salt(("raw_body", tab.id))
-                                .frame(false)
-                                .code_editor()
-                                .layouter(&mut layouter),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add_sized(
+                        egui::vec2(inner_w, editor_min_h),
+                        egui::TextEdit::multiline(content)
+                            .id_salt(("raw_body", tab.id))
+                            .frame(false)
+                            .code_editor()
+                            .layouter(&mut layouter),
+                    );
+                    if response.changed() {
+                        tab.dirty = true;
+                    }
+                    if maybe_var_autocomplete(
+                        ui,
+                        palette,
+                        response.id,
+                        response.rect,
+                        response.has_focus(),
+                        content,
+                        active_vars,
+                    ) {
                         tab.dirty = true;
                     }
                 });
@@ -813,16 +821,25 @@ fn render_body_tab(
                 .corner_radius(CornerRadius::same(RADIUS_CONTROL))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    if ui
-                        .add_sized(
-                            egui::vec2((avail_w - 18.0).max(160.0), q_h),
-                            egui::TextEdit::multiline(query)
-                                .id_salt(("gql_query", tab.id))
-                                .frame(false)
-                                .code_editor(),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add_sized(
+                        egui::vec2((avail_w - 18.0).max(160.0), q_h),
+                        egui::TextEdit::multiline(query)
+                            .id_salt(("gql_query", tab.id))
+                            .frame(false)
+                            .code_editor(),
+                    );
+                    if response.changed() {
+                        tab.dirty = true;
+                    }
+                    if maybe_var_autocomplete(
+                        ui,
+                        palette,
+                        response.id,
+                        response.rect,
+                        response.has_focus(),
+                        query,
+                        active_vars,
+                    ) {
                         tab.dirty = true;
                     }
                 });
@@ -841,17 +858,24 @@ fn render_body_tab(
                 .corner_radius(CornerRadius::same(RADIUS_CONTROL))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    if ui
-                        .add_sized(
-                            egui::vec2((avail_w - 18.0).max(160.0), (editor_min_h * 0.34).max(80.0)),
-                            egui::TextEdit::multiline(&mut vars_str)
-                                .id_salt(("gql_vars", tab.id))
-                                .frame(false)
-                                .code_editor()
-                                .layouter(&mut layouter),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add_sized(
+                        egui::vec2((avail_w - 18.0).max(160.0), (editor_min_h * 0.34).max(80.0)),
+                        egui::TextEdit::multiline(&mut vars_str)
+                            .id_salt(("gql_vars", tab.id))
+                            .frame(false)
+                            .code_editor()
+                            .layouter(&mut layouter),
+                    );
+                    let auto_closed = maybe_var_autocomplete(
+                        ui,
+                        palette,
+                        response.id,
+                        response.rect,
+                        response.has_focus(),
+                        &mut vars_str,
+                        active_vars,
+                    );
+                    if response.changed() || auto_closed {
                         *variables = if vars_str.trim().is_empty() {
                             None
                         } else {
@@ -996,14 +1020,20 @@ fn switch_body_mode(body: &mut Body, mode: BodyModeChoice) {
     };
 }
 
-fn render_script_tab(ui: &mut Ui, palette: Palette, tab: &mut RequestTabState) {
-    if render_script_editor(
+fn render_script_tab(
+    ui: &mut Ui,
+    palette: Palette,
+    tab: &mut RequestTabState,
+    active_vars: &[Variable],
+) {
+    if render_script_editor_with_vars(
         ui,
         palette,
         ("req_script", tab.id),
         &mut tab.active_script_tab,
         &mut tab.request.scripts,
         "Runs after Collection & Folder scripts for this request.",
+        active_vars,
     ) {
         tab.dirty = true;
     }
@@ -1016,6 +1046,18 @@ pub fn render_script_editor(
     active_sub: &mut ScriptSubTab,
     scripts: &mut Scripts,
     scope_hint: &str,
+) -> bool {
+    render_script_editor_with_vars(ui, palette, id_salt, active_sub, scripts, scope_hint, &[])
+}
+
+fn render_script_editor_with_vars(
+    ui: &mut Ui,
+    palette: Palette,
+    id_salt: impl std::hash::Hash + Copy,
+    active_sub: &mut ScriptSubTab,
+    scripts: &mut Scripts,
+    scope_hint: &str,
+    active_vars: &[Variable],
 ) -> bool {
     let mut changed = false;
     let current_sub = *active_sub;
@@ -1219,17 +1261,24 @@ pub fn render_script_editor(
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             let inner_w = (avail_w - 20.0).max(160.0);
-            if ui
-                .add_sized(
-                    egui::vec2(inner_w, editor_h),
-                    egui::TextEdit::multiline(&mut text)
-                        .id_salt((id_salt, *active_sub as u8))
-                        .frame(false)
-                        .code_editor()
-                        .hint_text(hint),
-                )
-                .changed()
-            {
+            let response = ui.add_sized(
+                egui::vec2(inner_w, editor_h),
+                egui::TextEdit::multiline(&mut text)
+                    .id_salt((id_salt, *active_sub as u8))
+                    .frame(false)
+                    .code_editor()
+                    .hint_text(hint),
+            );
+            let auto_closed = maybe_var_autocomplete(
+                ui,
+                palette,
+                response.id,
+                response.rect,
+                response.has_focus(),
+                &mut text,
+                active_vars,
+            );
+            if response.changed() || auto_closed {
                 *slot = if text.trim().is_empty() {
                     None
                 } else {
@@ -1451,7 +1500,7 @@ fn render_multipart_table(
                 if maybe_var_autocomplete(
                     ui,
                     palette,
-                    val_id.with("ac"),
+                    val_resp.id,
                     cols[3],
                     val_resp.has_focus(),
                     &mut part.value,
@@ -1624,7 +1673,6 @@ fn render_auth_tab(
         }
         Auth::Bearer { token } => {
             field_label(ui, palette, "Token");
-            let id = ui.make_persistent_id(("auth_bearer_token", tab.id));
             let resp = password_input(
                 ui,
                 palette,
@@ -1638,7 +1686,7 @@ fn render_auth_tab(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    id.with("ac"),
+                    resp.id,
                     resp.rect,
                     resp.has_focus(),
                     token,
@@ -1650,7 +1698,6 @@ fn render_auth_tab(
         }
         Auth::Basic { username, password } => {
             field_label(ui, palette, "Username");
-            let u_id = ui.make_persistent_id(("auth_basic_user", tab.id));
             let u_resp = styled_text_input(
                 ui,
                 palette,
@@ -1663,7 +1710,7 @@ fn render_auth_tab(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    u_id.with("ac"),
+                    u_resp.id,
                     u_resp.rect,
                     u_resp.has_focus(),
                     username,
@@ -1674,7 +1721,6 @@ fn render_auth_tab(
             }
             ui.add_space(8.0);
             field_label(ui, palette, "Password");
-            let p_id = ui.make_persistent_id(("auth_basic_pass", tab.id));
             let p_resp = password_input(
                 ui,
                 palette,
@@ -1688,7 +1734,7 @@ fn render_auth_tab(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    p_id.with("ac"),
+                    p_resp.id,
                     p_resp.rect,
                     p_resp.has_focus(),
                     password,
@@ -1704,7 +1750,6 @@ fn render_auth_tab(
             placement,
         } => {
             field_label(ui, palette, "Key Name");
-            let k_id = ui.make_persistent_id(("auth_apikey_name", tab.id));
             let k_resp = styled_text_input(
                 ui,
                 palette,
@@ -1717,7 +1762,7 @@ fn render_auth_tab(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    k_id.with("ac"),
+                    k_resp.id,
                     k_resp.rect,
                     k_resp.has_focus(),
                     key,
@@ -1728,7 +1773,6 @@ fn render_auth_tab(
             }
             ui.add_space(8.0);
             field_label(ui, palette, "Value");
-            let v_id = ui.make_persistent_id(("auth_apikey_val", tab.id));
             let v_resp = password_input(
                 ui,
                 palette,
@@ -1742,7 +1786,7 @@ fn render_auth_tab(
                 || maybe_var_autocomplete(
                     ui,
                     palette,
-                    v_id.with("ac"),
+                    v_resp.id,
                     v_resp.rect,
                     v_resp.has_focus(),
                     value,
@@ -1948,7 +1992,7 @@ fn render_assertions_tab(ui: &mut Ui, palette: Palette, tab: &mut RequestTabStat
             if maybe_assertion_autocomplete(
                 ui,
                 palette,
-                expr_id.with("ac"),
+                expr_resp.id,
                 cols[1],
                 expr_resp.has_focus(),
                 &mut assertion.expression,
@@ -2052,7 +2096,7 @@ fn render_assertions_tab(ui: &mut Ui, palette: Palette, tab: &mut RequestTabStat
         maybe_assertion_autocomplete(
             ui,
             palette,
-            ge_id.with("ac"),
+            ge.id,
             gcols[1],
             ge.has_focus(),
             &mut ghost_expr,
