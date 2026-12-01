@@ -106,13 +106,9 @@ pub fn share_changes(
         runner.run_checked(&add_args)?;
     }
 
-    let has_staged_changes = match runner.run_checked(&["diff", "--cached", "--quiet", "--"]) {
-        Ok(_) => false,
-        Err(error) if error.code == Some(1) => true,
-        Err(error) => return Err(error),
-    };
+    let staged_changes = has_staged_changes(runner)?;
 
-    if has_staged_changes {
+    if staged_changes {
         let commit_message = normalize_commit_message(message);
         runner.run_checked(&["commit", "-m", &commit_message])?;
     } else {
@@ -131,7 +127,7 @@ pub fn share_changes(
     let commit = runner.run_checked(&["rev-parse", "HEAD"])?;
 
     Ok(ShareReport {
-        committed: has_staged_changes,
+        committed: staged_changes,
         commit: Some(commit),
         pushed: true,
         retried,
@@ -146,6 +142,14 @@ pub fn latest_backup_tag(runner: &GitRunner) -> Result<Option<String>, GitError>
 
 pub fn is_offline_error(error: &GitError) -> bool {
     error.kind == GitErrorKind::Offline
+}
+
+pub(crate) fn has_staged_changes(runner: &GitRunner) -> Result<bool, GitError> {
+    match runner.run_checked(&["diff", "--cached", "--quiet", "--"]) {
+        Ok(_) => Ok(false),
+        Err(error) if error.code == Some(1) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn push_with_retry(runner: &GitRunner) -> Result<bool, GitError> {
@@ -204,7 +208,7 @@ fn count_changed_files(runner: &GitRunner, tag: &str) -> Result<usize, GitError>
         .count())
 }
 
-fn validate_paths(paths: &[String]) -> Result<Vec<String>, GitError> {
+pub(crate) fn validate_paths(paths: &[String]) -> Result<Vec<String>, GitError> {
     let mut validated_paths = Vec::with_capacity(paths.len());
 
     for raw_path in paths {
@@ -237,7 +241,7 @@ fn validate_paths(paths: &[String]) -> Result<Vec<String>, GitError> {
     Ok(validated_paths)
 }
 
-fn normalize_commit_message(message: &str) -> String {
+pub(crate) fn normalize_commit_message(message: &str) -> String {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return String::from(DEFAULT_COMMIT_MESSAGE);
@@ -252,7 +256,7 @@ fn current_epoch_millis() -> u128 {
         .map_or(0, |elapsed| elapsed.as_millis())
 }
 
-fn other_error(message: impl Into<String>) -> GitError {
+pub(crate) fn other_error(message: impl Into<String>) -> GitError {
     GitError {
         kind: GitErrorKind::Other,
         args: Vec::new(),
