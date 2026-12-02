@@ -12,8 +12,9 @@ use crate::collection_merge::{merge_collection, MergeReport};
 use crate::contract_map;
 use crate::runner::{EngineRunner, InFlightRequest, InFlightRun};
 use crate::state::{
-    format_bytes, sanitize_filename, AppTheme, ImportTab, LiveStreamState, OpenTab, PromptAction,
-    PromptModalState, RequestTab, RequestTabState, SplitOrientation, ToastTone, WorkspaceState,
+    format_bytes, sanitize_filename, sync_path_params_from_url, sync_query_to_url, AppTheme,
+    ImportTab, LiveStreamState, OpenTab, PromptAction, PromptModalState, RequestTab,
+    RequestTabState, SplitOrientation, ToastTone, WorkspaceState,
 };
 use crate::storage::{apply_persisted, default_workspace_path, load_workspace, save_workspace};
 use crate::theme::{
@@ -56,7 +57,10 @@ impl CottonApiApp {
         let ws_path = default_workspace_path();
         if (!is_headless_exit || cfg.open_path.is_none()) && ws_path.is_file() {
             match load_workspace(&ws_path) {
-                Ok(persisted) => apply_persisted(&mut state, persisted),
+                Ok(persisted) => {
+                    apply_persisted(&mut state, persisted);
+                    views::team_convert::reload_team_collections_from_disk(&mut state);
+                }
                 Err(err) => {
                     eprintln!("cottonapi-desktop: failed to load workspace: {err}");
                     state.set_toast(ToastTone::Error, format!("Workspace load failed: {err}"));
@@ -295,7 +299,7 @@ impl CottonApiApp {
                 ToastTone::Info,
                 format!("Updated {total_env_updates} env variable(s) from script"),
             );
-            let _ = save_workspace(&self.state, &default_workspace_path());
+            self.persist_workspace();
         }
 
         for (req, resp) in recorded_history {
@@ -327,6 +331,25 @@ impl CottonApiApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         if self.state.prompt_modal.is_some() {
             return;
+        }
+        if !ctx.wants_keyboard_input()
+            && !self.state.import_modal.open
+            && !self.state.code_modal.open
+        {
+            if let Some(pasted_curl) = ctx.input_mut(|i| views::take_pasted_curl(&mut i.events)) {
+                let reuse_empty_scratch = self.state.active_request_tab().is_some_and(|tab| {
+                    let url = tab.request.url.trim();
+                    tab.source.is_none()
+                        && (url.is_empty() || url == "https://" || url == "http://")
+                        && tab.request.headers.is_empty()
+                        && tab.request.body.is_empty()
+                });
+                if reuse_empty_scratch {
+                    actions.push(UiAction::ApplyCurlToActiveTab(pasted_curl));
+                } else {
+                    actions.push(UiAction::ImportCurl(pasted_curl));
+                }
+            }
         }
         ctx.input(|i| {
             let cmd = i.modifiers.command;
@@ -362,6 +385,11 @@ impl CottonApiApp {
         }
     }
 
+    fn persist_workspace(&mut self) {
+        views::team_convert::sync_all_team_collections(&mut self.state);
+        let _ = save_workspace(&self.state, &default_workspace_path());
+    }
+
     fn process_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
         for action in actions {
             match action {
@@ -370,13 +398,13 @@ impl CottonApiApp {
                 UiAction::SaveActiveTab => {
                     if self.state.save_active_tab() {
                         self.state.set_toast(ToastTone::Success, "Saved request");
-                        let _ = save_workspace(&self.state, &default_workspace_path());
+                        self.persist_workspace();
                     }
                 }
                 UiAction::RenameActiveRequest { name, persist } => {
                     self.state.sync_active_request_name(&name);
                     if persist {
-                        let _ = save_workspace(&self.state, &default_workspace_path());
+                        self.persist_workspace();
                     }
                 }
                 UiAction::OpenCodeModal => {
@@ -414,16 +442,59 @@ impl CottonApiApp {
                     }
                 }
                 UiAction::ImportCurl(raw) => match cottonapi_import::parse_curl(&raw) {
-                    Ok(req) => {
+                    Ok(mut req) => {
+                        sync_query_to_url(&mut req);
+                        sync_path_params_from_url(&mut req);
+                        let summary = format!("{} {}", req.method.as_str(), req.url);
+                        let has_body = !req.body.is_empty();
                         self.state.open_imported_request(req);
+                        if has_body {
+                            if let Some(tab) = self.state.active_request_tab_mut() {
+                                tab.active_req_tab = RequestTab::Body;
+                            }
+                        }
                         self.state.import_modal.open = false;
                         self.state.import_modal.error = None;
                         self.state.import_modal.curl_input.clear();
-                        self.state
-                            .set_toast(ToastTone::Success, "Imported cURL request");
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!("Imported cURL ({summary})"),
+                        );
                     }
                     Err(err) => {
-                        self.state.import_modal.error = Some(err.to_string());
+                        let msg = err.to_string();
+                        if self.state.import_modal.open {
+                            self.state.import_modal.error = Some(msg);
+                        } else {
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Invalid cURL: {msg}"));
+                        }
+                    }
+                },
+                UiAction::ApplyCurlToActiveTab(raw) => match cottonapi_import::parse_curl(&raw) {
+                    Ok(mut parsed) => {
+                        sync_query_to_url(&mut parsed);
+                        sync_path_params_from_url(&mut parsed);
+                        let summary = format!("{} {}", parsed.method.as_str(), parsed.url);
+                        if let Some(tab) = self.state.active_request_tab_mut() {
+                            apply_parsed_curl_to_tab(tab, parsed);
+                        } else {
+                            let has_body = !parsed.body.is_empty();
+                            self.state.open_imported_request(parsed);
+                            if has_body {
+                                if let Some(tab) = self.state.active_request_tab_mut() {
+                                    tab.active_req_tab = RequestTab::Body;
+                                }
+                            }
+                        }
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!("Imported cURL ({summary})"),
+                        );
+                    }
+                    Err(err) => {
+                        self.state
+                            .set_toast(ToastTone::Error, format!("Invalid cURL: {err}"));
                     }
                 },
                 UiAction::ScanRepo(path) => match cottonapi_discovery::discover(&path) {
@@ -651,7 +722,7 @@ impl CottonApiApp {
                 }
                 UiAction::StartCollectionRun => self.start_collection_run(ctx),
                 UiAction::PersistWorkspace => {
-                    let _ = save_workspace(&self.state, &default_workspace_path());
+                    self.persist_workspace();
                 }
             }
         }
@@ -1171,7 +1242,12 @@ impl CottonApiApp {
                                 );
                             }
                             OpenTab::Request(_) => {
-                                let active_vars = self.state.active_env_variables();
+                                let active_vars = match &self.state.tabs[active_idx] {
+                                    OpenTab::Request(tab) => {
+                                        self.state.variables_for_request_tab(tab)
+                                    }
+                                    _ => Vec::new(),
+                                };
                                 let mut split = self.state.split;
                                 let mut split_ratio = self.state.split_ratio;
                                 let OpenTab::Request(tab) = &mut self.state.tabs[active_idx] else {
@@ -1321,6 +1397,12 @@ impl CottonApiApp {
                         actions.push(UiAction::OpenImportModal(ImportTab::Files));
                     }
                 });
+                ui.add_space(12.0);
+                caption(
+                    ui,
+                    palette,
+                    "Tip: Paste any cURL command (⌘V) directly into the URL bar or workspace",
+                );
             });
         });
     }
@@ -1505,6 +1587,7 @@ impl eframe::App for CottonApiApp {
         let mut actions = Vec::new();
 
         self.handle_dropped_files(ctx, &mut actions);
+        crate::autocomplete::begin_frame(ctx);
         self.handle_shortcuts(ctx, &mut actions);
 
         self.render_top_bar(ctx, palette, &mut actions);
@@ -1658,6 +1741,16 @@ fn import_or_discover_path(
     state: &mut WorkspaceState,
     path: &Path,
 ) -> Result<(String, usize, String), String> {
+    if path.is_dir() && path.join("cotton.json").is_file() {
+        let collection = views::team_convert::refresh_team_collection(path)?;
+        let count = collection.request_count();
+        let name = collection.name.clone();
+        let col_idx = state.add_collection(collection, Some(path.to_path_buf()), "team");
+        if let Some(first) = state.first_request_ref(col_idx) {
+            state.open_request_tab(first);
+        }
+        return Ok((name, count, String::from("team")));
+    }
     let detected = cottonapi_import::detect(path);
     match detected {
         SourceKind::RepoScan => {
@@ -1697,6 +1790,29 @@ fn import_or_discover_path(
 #[allow(dead_code)]
 fn _unused_helpers(_c: &Collection, _i: &Item, _r: &Color32, _s: StrokeKind, _u: &Ui, _f: fn(usize) -> String) {
     let _ = format_bytes(0);
+}
+
+fn apply_parsed_curl_to_tab(tab: &mut RequestTabState, parsed: Request) {
+    let should_replace_name = tab.source.is_none()
+        && matches!(
+            tab.request.name.trim(),
+            "" | "Untitled" | "New Request" | "Untitled Request"
+        );
+    if should_replace_name {
+        tab.request.name = parsed.name;
+    }
+    let has_body = !parsed.body.is_empty();
+    tab.request.method = parsed.method;
+    tab.request.url = parsed.url;
+    tab.request.query = parsed.query;
+    tab.request.path_params = parsed.path_params;
+    tab.request.headers = parsed.headers;
+    tab.request.auth = parsed.auth;
+    tab.request.body = parsed.body;
+    if has_body {
+        tab.active_req_tab = RequestTab::Body;
+    }
+    tab.dirty = true;
 }
 
 #[cfg(test)]
@@ -1859,5 +1975,63 @@ mod tests {
                 run_layout_pass(&ctx, &mut app, w, h);
             }
         }
+    }
+
+    #[test]
+    fn global_paste_curl_creates_or_populates_endpoint() {
+        let ctx = egui::Context::default();
+        let mut app = CottonApiApp::new_for_test(&ctx);
+        app.state.new_scratch_tab();
+
+        let curl = "curl -X POST https://api.example.com/v1/orders?dry_run=true \\\n  -H 'Authorization: Bearer tok123' \\\n  --json '{\"amount\":5000}'";
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::Paste(curl.to_string()));
+        let _ = ctx.run(raw, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_shortcuts(ctx, &mut actions);
+            app.process_actions(ctx, actions);
+        });
+
+        assert_eq!(app.state.tabs.len(), 1);
+        let tab = app.state.active_request_tab().expect("active tab");
+        assert_eq!(tab.request.method.as_str(), "POST");
+        assert_eq!(
+            tab.request.url,
+            "https://api.example.com/v1/orders?dry_run=true"
+        );
+        assert_eq!(tab.request.query.len(), 1);
+        assert_eq!(
+            tab.request.auth,
+            cottonapi_core::Auth::Bearer {
+                token: String::from("tok123")
+            }
+        );
+        assert_eq!(tab.active_req_tab, RequestTab::Body);
+
+        let curl2 = "$ curl https://api.example.com/v1/ping";
+        let mut raw2 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        raw2.events.push(egui::Event::Paste(curl2.to_string()));
+        let _ = ctx.run(raw2, |ctx| {
+            let mut actions = Vec::new();
+            app.handle_shortcuts(ctx, &mut actions);
+            app.process_actions(ctx, actions);
+        });
+
+        assert_eq!(app.state.tabs.len(), 2);
+        let tab2 = app.state.active_request_tab().expect("second tab");
+        assert_eq!(tab2.request.method.as_str(), "GET");
+        assert_eq!(tab2.request.url, "https://api.example.com/v1/ping");
     }
 }

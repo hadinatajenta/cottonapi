@@ -1,6 +1,6 @@
 use crate::error::TeamResult;
 use crate::secrets::{
-    collect_secret_requirements, LocalOverrides, SecretKey, SecretScope, SecretStore,
+    join_path, locator, LocalOverrides, SecretKey, SecretScope, SecretStore,
 };
 use cottonapi_core::{Collection, Folder, Item, Variable};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,31 +20,61 @@ pub fn resolve_collection(
 ) -> TeamResult<ResolvedCollection> {
     let mut resolved = collection.clone();
     let mut missing = BTreeSet::new();
-    let mut secret_values = BTreeMap::new();
 
-    for entry in collect_secret_requirements(collection) {
-        if !scope_is_active(&entry.key.scope, active_env) {
-            continue;
-        }
+    let mut collection_secrets = BTreeMap::new();
+    resolve_scope_variables(
+        &resolved.root.variables,
+        &SecretScope::Collection,
+        store,
+        collection_id,
+        &mut collection_secrets,
+        &mut missing,
+    )?;
 
-        match store.get(collection_id, &entry.key)? {
-            Some(value) => {
-                secret_values.insert(entry.key.name.clone(), value);
-            }
-            None if !entry.value.is_empty() => {
-                secret_values.insert(entry.key.name.clone(), entry.value.clone());
-            }
-            None => {
-                missing.insert(entry.key);
-            }
-        }
+    let active_env_index = active_env.and_then(|active| {
+        resolved
+            .environments
+            .iter()
+            .position(|env| env.name.eq_ignore_ascii_case(active))
+    });
+
+    let mut base_secrets = collection_secrets.clone();
+    if let Some(index) = active_env_index {
+        let env = &resolved.environments[index];
+        resolve_scope_variables(
+            &env.variables,
+            &SecretScope::Environment(env.name.clone()),
+            store,
+            collection_id,
+            &mut base_secrets,
+            &mut missing,
+        )?;
     }
 
-    apply_values(&mut resolved, &secret_values);
+    apply_to_variables(&mut resolved.root.variables, &collection_secrets);
+    if let Some(index) = active_env_index {
+        apply_to_variables(&mut resolved.environments[index].variables, &base_secrets);
+    }
+
+    resolve_folder_children(
+        &mut resolved.root,
+        "",
+        &base_secrets,
+        store,
+        collection_id,
+        &mut missing,
+    )?;
 
     let mut additions = Vec::new();
     for (name, value) in &local_overrides.variables {
-        if apply_named_value(&mut resolved, name, value) == 0 {
+        let mut applied_active_base =
+            apply_named_to_variables(&mut resolved.root.variables, name, value);
+        if let Some(index) = active_env_index {
+            applied_active_base +=
+                apply_named_to_variables(&mut resolved.environments[index].variables, name, value);
+        }
+        apply_named_to_descendants(&mut resolved.root, name, value);
+        if applied_active_base == 0 {
             additions.push(Variable::new(name.clone(), value.clone()));
         }
     }
@@ -56,33 +86,97 @@ pub fn resolve_collection(
     })
 }
 
-fn scope_is_active(scope: &SecretScope, active_env: Option<&str>) -> bool {
-    match scope {
-        SecretScope::Environment(name) => {
-            active_env.is_some_and(|active| name.eq_ignore_ascii_case(active))
-        }
-        _ => true,
-    }
-}
-
-fn apply_values(collection: &mut Collection, values: &BTreeMap<String, String>) {
-    apply_to_folder(&mut collection.root, values);
-    for environment in &mut collection.environments {
-        apply_to_variables(&mut environment.variables, values);
-    }
-}
-
-fn apply_to_folder(folder: &mut Folder, values: &BTreeMap<String, String>) {
-    apply_to_variables(&mut folder.variables, values);
-    for item in &mut folder.items {
-        match item {
-            Item::Folder(subfolder) => apply_to_folder(subfolder, values),
-            Item::Request(request) => {
-                apply_to_variables(&mut request.variables, values);
-                apply_to_variables(&mut request.post_response_variables, values);
+fn resolve_scope_variables(
+    variables: &[Variable],
+    scope: &SecretScope,
+    store: &dyn SecretStore,
+    collection_id: &str,
+    values: &mut BTreeMap<String, String>,
+    missing: &mut BTreeSet<SecretKey>,
+) -> TeamResult<()> {
+    for variable in variables
+        .iter()
+        .filter(|variable| variable.enabled && variable.secret)
+    {
+        let key = SecretKey {
+            scope: scope.clone(),
+            name: variable.name.clone(),
+        };
+        match store.get(collection_id, &key)? {
+            Some(value) => {
+                values.insert(variable.name.clone(), value);
+            }
+            None if !variable.value.is_empty() => {
+                values.insert(variable.name.clone(), variable.value.clone());
+            }
+            None => {
+                missing.insert(key);
             }
         }
     }
+
+    Ok(())
+}
+
+fn resolve_folder_children(
+    folder: &mut Folder,
+    parent_path: &str,
+    inherited: &BTreeMap<String, String>,
+    store: &dyn SecretStore,
+    collection_id: &str,
+    missing: &mut BTreeSet<SecretKey>,
+) -> TeamResult<()> {
+    for item in &mut folder.items {
+        match item {
+            Item::Folder(subfolder) => {
+                let path = join_path(parent_path, &subfolder.name);
+                let scope = SecretScope::Folder(locator(subfolder.id.as_deref(), &path));
+                let mut folder_effective = inherited.clone();
+                resolve_scope_variables(
+                    &subfolder.variables,
+                    &scope,
+                    store,
+                    collection_id,
+                    &mut folder_effective,
+                    missing,
+                )?;
+                apply_to_variables(&mut subfolder.variables, &folder_effective);
+                resolve_folder_children(
+                    subfolder,
+                    &path,
+                    &folder_effective,
+                    store,
+                    collection_id,
+                    missing,
+                )?;
+            }
+            Item::Request(request) => {
+                let path = join_path(parent_path, &request.name);
+                let scope = SecretScope::Request(locator(request.id.as_deref(), &path));
+                let mut request_effective = inherited.clone();
+                resolve_scope_variables(
+                    &request.variables,
+                    &scope,
+                    store,
+                    collection_id,
+                    &mut request_effective,
+                    missing,
+                )?;
+                resolve_scope_variables(
+                    &request.post_response_variables,
+                    &scope,
+                    store,
+                    collection_id,
+                    &mut request_effective,
+                    missing,
+                )?;
+                apply_to_variables(&mut request.variables, &request_effective);
+                apply_to_variables(&mut request.post_response_variables, &request_effective);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn apply_to_variables(variables: &mut [Variable], values: &BTreeMap<String, String>) {
@@ -93,29 +187,19 @@ fn apply_to_variables(variables: &mut [Variable], values: &BTreeMap<String, Stri
     }
 }
 
-fn apply_named_value(collection: &mut Collection, name: &str, value: &str) -> usize {
-    let mut applied = apply_named_to_folder(&mut collection.root, name, value);
-    for environment in &mut collection.environments {
-        applied += apply_named_to_variables(&mut environment.variables, name, value);
-    }
-    applied
-}
-
-fn apply_named_to_folder(folder: &mut Folder, name: &str, value: &str) -> usize {
-    let mut applied = apply_named_to_variables(&mut folder.variables, name, value);
+fn apply_named_to_descendants(folder: &mut Folder, name: &str, value: &str) {
     for item in &mut folder.items {
         match item {
             Item::Folder(subfolder) => {
-                applied += apply_named_to_folder(subfolder, name, value);
+                apply_named_to_variables(&mut subfolder.variables, name, value);
+                apply_named_to_descendants(subfolder, name, value);
             }
             Item::Request(request) => {
-                applied += apply_named_to_variables(&mut request.variables, name, value);
-                applied +=
-                    apply_named_to_variables(&mut request.post_response_variables, name, value);
+                apply_named_to_variables(&mut request.variables, name, value);
+                apply_named_to_variables(&mut request.post_response_variables, name, value);
             }
         }
     }
-    applied
 }
 
 fn apply_named_to_variables(variables: &mut [Variable], name: &str, value: &str) -> usize {
@@ -125,7 +209,9 @@ fn apply_named_to_variables(variables: &mut [Variable], name: &str, value: &str)
         .filter(|variable| variable.name == name)
     {
         variable.value = value.to_string();
-        applied += 1;
+        if variable.enabled {
+            applied += 1;
+        }
     }
     applied
 }
@@ -473,5 +559,123 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_isolates_same_named_secrets_across_sibling_requests() {
+        let mut collection = Collection::new("SiblingSecrets");
+        let mut req1 = Request::new("First", Method::new("GET"), "https://api.example.test/one");
+        req1.id = Some(String::from("req-1"));
+        req1.variables.push(secret("api_key", ""));
+
+        let mut req2 = Request::new("Second", Method::new("GET"), "https://api.example.test/two");
+        req2.id = Some(String::from("req-2"));
+        req2.variables.push(secret("api_key", ""));
+
+        collection.root.items.push(Item::Request(Box::new(req1)));
+        collection.root.items.push(Item::Request(Box::new(req2)));
+
+        let mut store = FakeStore::default();
+        store.insert(
+            "collection-1",
+            key(SecretScope::Request(String::from("req-1")), "api_key"),
+            "first-secret",
+        );
+        store.insert(
+            "collection-1",
+            key(SecretScope::Request(String::from("req-2")), "api_key"),
+            "second-secret",
+        );
+
+        let resolved = resolve(&collection, None, &store);
+
+        let Item::Request(resolved_1) = &resolved.collection.root.items[0] else {
+            panic!("expected first request");
+        };
+        let Item::Request(resolved_2) = &resolved.collection.root.items[1] else {
+            panic!("expected second request");
+        };
+        assert_eq!(resolved_1.variables[0].value, "first-secret");
+        assert_eq!(resolved_2.variables[0].value, "second-secret");
+    }
+
+    #[test]
+    fn resolve_does_not_leak_request_secret_to_other_scopes() {
+        let mut collection = Collection::new("NoLeak");
+        collection
+            .root
+            .variables
+            .push(Variable::new("api_key", "root-plain"));
+
+        let mut req1 = Request::new("WithSecret", Method::new("GET"), "https://api.example.test/1");
+        req1.id = Some(String::from("req-secret"));
+        req1.variables.push(secret("api_key", ""));
+
+        let mut req2 = Request::new("Plain", Method::new("GET"), "https://api.example.test/2");
+        req2.id = Some(String::from("req-plain"));
+        req2.variables.push(Variable::new("api_key", "req2-plain"));
+
+        collection.root.items.push(Item::Request(Box::new(req1)));
+        collection.root.items.push(Item::Request(Box::new(req2)));
+
+        let mut store = FakeStore::default();
+        store.insert(
+            "collection-1",
+            key(SecretScope::Request(String::from("req-secret")), "api_key"),
+            "only-for-req1",
+        );
+
+        let resolved = resolve(&collection, None, &store);
+
+        assert_eq!(resolved.collection.root.variables[0].value, "root-plain");
+        let Item::Request(resolved_1) = &resolved.collection.root.items[0] else {
+            panic!("expected first request");
+        };
+        let Item::Request(resolved_2) = &resolved.collection.root.items[1] else {
+            panic!("expected second request");
+        };
+        assert_eq!(resolved_1.variables[0].value, "only-for-req1");
+        assert_eq!(resolved_2.variables[0].value, "req2-plain");
+    }
+
+    #[test]
+    fn resolve_local_override_applies_when_name_exists_only_in_inactive_env() {
+        let mut collection = Collection::new("InactiveOverride");
+        collection.environments.push(Environment {
+            name: String::from("Staging"),
+            variables: vec![Variable::new("api_url", "https://staging.example.test")],
+        });
+        collection.environments.push(Environment {
+            name: String::from("Prod"),
+            variables: vec![Variable::new("other", "value")],
+        });
+
+        let mut overrides = LocalOverrides::default();
+        overrides
+            .variables
+            .insert(String::from("api_url"), String::from("https://local.example.test"));
+
+        let resolved = resolve_collection(
+            &collection,
+            Some("Prod"),
+            &FakeStore::default(),
+            &overrides,
+            "collection-1",
+        )
+        .expect("resolve collection");
+
+        assert_eq!(
+            resolved.collection.environments[0].variables[0].value,
+            "https://staging.example.test"
+        );
+        let root_override = resolved
+            .collection
+            .root
+            .variables
+            .iter()
+            .find(|variable| variable.name == "api_url")
+            .expect("root override");
+        assert_eq!(root_override.value, "https://local.example.test");
+        assert!(root_override.enabled);
     }
 }

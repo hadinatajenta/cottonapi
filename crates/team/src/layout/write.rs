@@ -214,9 +214,40 @@ fn copy_layout_file(source_root: &Path, target: &Path, relative: &Path) -> TeamR
         create_directory(parent)?;
     }
 
-    fs::copy(&source, &destination)
-        .map(|_| ())
-        .map_err(|error| io_error(&destination, error))
+    if relative == Path::new(".gitignore") && destination.is_file() {
+        let existing =
+            fs::read_to_string(&destination).map_err(|error| io_error(&destination, error))?;
+        if !has_cottonapi_ignore_entry(&existing) {
+            let mut updated = existing;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(".cottonapi/\n");
+            write_text(&destination, &updated)?;
+        }
+        return Ok(());
+    }
+
+    if relative == Path::new(".gitattributes") && destination.is_file() {
+        return Ok(());
+    }
+
+    let source_bytes = fs::read(&source).map_err(|error| io_error(&source, error))?;
+    if destination.is_file() {
+        if let Ok(existing_bytes) = fs::read(&destination) {
+            if existing_bytes == source_bytes {
+                return Ok(());
+            }
+        }
+    }
+
+    fs::write(&destination, source_bytes).map_err(|error| io_error(&destination, error))
+}
+
+fn has_cottonapi_ignore_entry(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| matches!(line.trim(), ".cottonapi/" | ".cottonapi"))
 }
 
 fn ensure_no_symlink_components(target: &Path, relative: &Path) -> TeamResult<()> {

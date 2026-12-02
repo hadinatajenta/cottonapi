@@ -1212,6 +1212,40 @@ fn overwrite_still_removes_stale_layout_folders() {
     );
 }
 
+#[test]
+fn overwrite_preserves_custom_gitignore_and_ensures_cottonapi_entry() {
+    let target = TempTarget::new("overwrite-gitignore");
+    let mut collection = sample_collection();
+    write_to(&target, &mut collection);
+
+    fs::write(target.path().join(".gitignore"), "*.log\n").expect("write custom gitignore");
+    fs::write(target.path().join(".gitattributes"), "* text=auto\n")
+        .expect("write custom gitattributes");
+
+    write_collection_over(&mut collection, target.path()).expect("overwrite collection");
+
+    assert_eq!(
+        fs::read_to_string(target.path().join(".gitignore")).expect("read gitignore"),
+        "*.log\n.cottonapi/\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.path().join(".gitattributes")).expect("read gitattributes"),
+        "* text=auto\n"
+    );
+
+    fs::write(
+        target.path().join(".gitignore"),
+        "*.log\n.cottonapi/\ndist/\n",
+    )
+    .expect("write gitignore with entry");
+    write_collection_over(&mut collection, target.path()).expect("overwrite collection again");
+
+    assert_eq!(
+        fs::read_to_string(target.path().join(".gitignore")).expect("read gitignore"),
+        "*.log\n.cottonapi/\ndist/\n"
+    );
+}
+
 fn request_from(item: &Item) -> &Request {
     match item {
         Item::Request(request) => request,

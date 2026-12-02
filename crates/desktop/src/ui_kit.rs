@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use crate::autocomplete::{
     maybe_header_name_autocomplete, maybe_header_value_autocomplete, maybe_var_autocomplete,
+    maybe_var_hover_tooltip,
 };
 use crate::state::ToastTone;
 use crate::theme::{highlight_template_vars, method_color, Palette, RADIUS_CARD, RADIUS_CONTROL};
@@ -568,6 +569,19 @@ pub fn toast_banner(
     dismissed
 }
 
+pub fn show_sized_text_edit(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    edit: egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(ui.layout().main_dir()),
+        |ui| edit.show(ui),
+    )
+    .inner
+}
+
 pub fn styled_text_input(
     ui: &mut Ui,
     palette: Palette,
@@ -576,6 +590,17 @@ pub fn styled_text_input(
     hint: &str,
     width: f32,
 ) -> Response {
+    styled_text_input_output(ui, palette, id_salt, value, hint, width).response
+}
+
+pub fn styled_text_input_output(
+    ui: &mut Ui,
+    palette: Palette,
+    id_salt: impl Hash,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::text_edit::TextEditOutput {
     let edit_id = ui.make_persistent_id(id_salt);
     let is_focused = ui.memory(|m| m.has_focus(edit_id));
     let stroke = if is_focused {
@@ -594,16 +619,15 @@ pub fn styled_text_input(
                 egui::vec2(inner_width, INPUT_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(value)
-                            .id(edit_id)
-                            .frame(false)
-                            .clip_text(true)
-                            .hint_text(
-                                RichText::new(hint).color(palette.text_muted.gamma_multiply(0.75)),
-                            )
-                            .desired_width(inner_width),
-                    )
+                    egui::TextEdit::singleline(value)
+                        .id(edit_id)
+                        .frame(false)
+                        .clip_text(true)
+                        .hint_text(
+                            RichText::new(hint).color(palette.text_muted.gamma_multiply(0.75)),
+                        )
+                        .desired_width(inner_width)
+                        .show(ui)
                 },
             )
             .inner
@@ -611,7 +635,7 @@ pub fn styled_text_input(
         .inner
 }
 
-pub fn password_input(
+pub fn password_input_output(
     ui: &mut Ui,
     palette: Palette,
     id_salt: impl Hash,
@@ -619,7 +643,7 @@ pub fn password_input(
     show_password: &mut bool,
     hint: &str,
     width: f32,
-) -> Response {
+) -> egui::text_edit::TextEditOutput {
     let edit_id = ui.make_persistent_id(id_salt);
     let is_focused = ui.memory(|m| m.has_focus(edit_id));
     let stroke = if is_focused {
@@ -645,17 +669,16 @@ pub fn password_input(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let edit_response = ui.add(
-                        egui::TextEdit::singleline(value)
-                            .id(edit_id)
-                            .password(!*show_password)
-                            .frame(false)
-                            .clip_text(true)
-                            .hint_text(
-                                RichText::new(hint).color(palette.text_muted.gamma_multiply(0.75)),
-                            )
-                            .desired_width(edit_width),
-                    );
+                    let edit_output = egui::TextEdit::singleline(value)
+                        .id(edit_id)
+                        .password(!*show_password)
+                        .frame(false)
+                        .clip_text(true)
+                        .hint_text(
+                            RichText::new(hint).color(palette.text_muted.gamma_multiply(0.75)),
+                        )
+                        .desired_width(edit_width)
+                        .show(ui);
                     let (glyph, tooltip) = if *show_password {
                         (icon::EYE_SLASH, "Hide secret")
                     } else {
@@ -664,7 +687,7 @@ pub fn password_input(
                     if icon_button(ui, palette, glyph, tooltip).clicked() {
                         *show_password = !*show_password;
                     }
-                    edit_response
+                    edit_output
                 },
             )
             .inner
@@ -782,8 +805,24 @@ pub fn table_cell_text(
     password: bool,
     layouter: Option<&mut dyn FnMut(&Ui, &str, f32) -> std::sync::Arc<egui::Galley>>,
 ) -> Response {
+    table_cell_text_output(ui, palette, cell_rect, id, text, hint, mono, password, layouter)
+        .response
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn table_cell_text_output(
+    ui: &mut Ui,
+    palette: Palette,
+    cell_rect: Rect,
+    id: egui::Id,
+    text: &mut String,
+    hint: &str,
+    mono: bool,
+    password: bool,
+    layouter: Option<&mut dyn FnMut(&Ui, &str, f32) -> std::sync::Arc<egui::Galley>>,
+) -> egui::text_edit::TextEditOutput {
     let inner = cell_rect.shrink2(egui::vec2(8.0, 4.0));
-    let resp = ui
+    let output = ui
         .allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.horizontal_centered(|ui| {
                 let mut edit = egui::TextEdit::singleline(text)
@@ -801,13 +840,13 @@ pub fn table_cell_text(
                 } else {
                     edit = edit.font(FontId::new(12.0, FontFamily::Proportional));
                 }
-                ui.add_sized(egui::vec2(inner.width().max(24.0), 22.0), edit)
+                show_sized_text_edit(ui, egui::vec2(inner.width().max(24.0), 22.0), edit)
             })
             .inner
         })
         .inner;
 
-    if resp.has_focus() {
+    if output.response.has_focus() {
         ui.painter().rect_stroke(
             cell_rect.shrink(0.5),
             CornerRadius::ZERO,
@@ -815,7 +854,7 @@ pub fn table_cell_text(
             StrokeKind::Inside,
         );
     }
-    resp
+    output
 }
 
 pub fn col_rects(row_rect: Rect, widths: &[f32]) -> Vec<Rect> {
@@ -944,7 +983,7 @@ pub fn kv_table(
                 let job = highlight_template_vars(string, font, palette, text_color);
                 ui.fonts(|f| f.layout_job(job))
             };
-            let val_resp = table_cell_text(
+            let val_output = table_cell_text_output(
                 ui,
                 palette,
                 cols[2],
@@ -955,6 +994,7 @@ pub fn kv_table(
                 false,
                 Some(&mut layouter),
             );
+            let val_resp = &val_output.response;
             if val_resp.changed() {
                 changed = true;
             }
@@ -987,6 +1027,7 @@ pub fn kv_table(
                     }
                 }
             }
+            maybe_var_hover_tooltip(ui, palette, &val_output, &row.value, active_vars);
 
             let mut desc = row.description.clone().unwrap_or_default();
             let desc_resp = table_cell_text(

@@ -6,14 +6,17 @@ use eframe::egui::{
 };
 
 use crate::state::{
-    filter_folder, format_duration, CollectionEntry, CollectionSectionTab, FilteredNode, ImportTab,
-    PromptAction, PromptModalState, RequestRef, SidebarSection, ToastTone, WorkspaceState,
+    filter_collection, format_duration, CollectionEntry, CollectionSectionTab, FilteredNode,
+    ImportTab, PromptAction, PromptModalState, RequestRef, SidebarSection, ToastTone,
+    WorkspaceState,
 };
 use crate::theme::{status_color, Palette, RADIUS_CONTROL};
 use crate::ui_kit::{
     caption, ghost_button, icon, icon_button, method_badge, pill, tree_toggle_icon,
 };
-use crate::views::team_perms::{folder_is_read_only, folder_relative_path, EntryPermissions};
+use crate::views::team_perms::{
+    folder_is_read_only, folder_relative_path, request_is_read_only, EntryPermissions,
+};
 use crate::views::UiAction;
 
 const RAIL_WIDTH: f32 = 44.0;
@@ -27,6 +30,7 @@ pub fn render_activity_rail(
     egui::SidePanel::left("activity_rail")
         .exact_width(RAIL_WIDTH)
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             egui::Frame::new()
                 .fill(palette.bg_surface)
@@ -175,6 +179,7 @@ pub fn render_sidebar_panel(
     let default_w = state.sidebar_width.clamp(200.0, 520.0);
     let panel_resp = egui::SidePanel::left("workspace_sidebar")
         .resizable(true)
+        .show_separator_line(false)
         .default_width(default_w)
         .width_range(200.0..=520.0)
         .frame(
@@ -190,6 +195,7 @@ pub fn render_sidebar_panel(
                 panel_rect.y_range(),
                 Stroke::new(1.0, palette.divider),
             );
+            ui.set_max_width(ui.available_width());
 
             match state.sidebar_section {
                 SidebarSection::Collections => render_collections_section(ui, palette, state, actions),
@@ -284,6 +290,7 @@ fn render_collections_section(
             let mut deferred_copy_curl: Option<RequestRef> = None;
             let mut deferred_reveal: Option<PathBuf> = None;
 
+            let mut shown_collections = 0usize;
             for col_idx in 0..col_count {
                 let col_id = state.collections[col_idx].id.clone();
                 let col_name = state.collections[col_idx].collection.name.clone();
@@ -296,11 +303,11 @@ fn render_collections_section(
                 } else {
                     None
                 };
-                let nodes = filter_folder(&state.collections[col_idx].collection.root, &query, &[]);
-
-                if !query.trim().is_empty() && nodes.is_empty() {
+                let Some(nodes) = filter_collection(&state.collections[col_idx].collection, &query)
+                else {
                     continue;
-                }
+                };
+                shown_collections += 1;
 
                 let team_badge = crate::views::team_git::badge_for(&state.collections[col_idx]);
 
@@ -594,10 +601,18 @@ fn render_collections_section(
                                 match crate::views::team_perms::generate_codeowners(
                                     &state.collections[col_idx],
                                 ) {
-                                    Ok(path) => state.set_toast(
-                                        ToastTone::Success,
-                                        format!("CODEOWNERS written to {}", path.display()),
-                                    ),
+                                    Ok(path) => {
+                                        if let Some(repo) =
+                                            state.collections[col_idx].source_path.as_deref()
+                                        {
+                                            crate::views::team_git::refresh_status(repo);
+                                            crate::views::team_perms::invalidate_cache(repo);
+                                        }
+                                        state.set_toast(
+                                            ToastTone::Success,
+                                            format!("CODEOWNERS written to {}", path.display()),
+                                        );
+                                    }
                                     Err(error) => {
                                         state.set_toast(ToastTone::Error, error);
                                     }
@@ -633,7 +648,7 @@ fn render_collections_section(
                             )
                             .clicked()
                             {
-                                crate::views::team_git::pull_now(state, col_idx);
+                                crate::views::team_git::pull_now(ui.ctx(), state, col_idx);
                                 ui.memory_mut(|m| m.close_popup());
                             }
                             if popup_menu_item(
@@ -756,13 +771,24 @@ fn render_collections_section(
                             deferred_copy_curl: &mut deferred_copy_curl,
                             entry: &state.collections[col_idx],
                             collection_root: &state.collections[col_idx].collection.root,
-                            permissions: permissions.as_ref(),
+                            permissions: permissions.as_deref(),
                         };
                         render_filtered_nodes(ui, &nodes, &mut ctx_bundle);
                     }
                 });
 
                 ui.add_space(4.0);
+            }
+
+            if shown_collections == 0 && !query.trim().is_empty() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    caption(ui, palette, "No matching collections or requests");
+                    ui.add_space(6.0);
+                    if ghost_button(ui, palette, icon::X, "Clear search", true).clicked() {
+                        state.search_query.clear();
+                    }
+                });
             }
 
             if let Some(req_ref) = deferred_open {
@@ -1160,16 +1186,14 @@ fn render_filtered_nodes(
                                 ));
                                 ui.memory_mut(|m| m.close_popup());
                             }
-                        }
-                        ui.separator();
-                        if popup_menu_item(ui, palette, icon::COPY, "Duplicate", None, false)
-                            .clicked()
-                        {
-                            *ctx_bundle.deferred_dup_folder =
-                                Some((ctx_bundle.col_idx, path.clone()));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        if !is_read_only {
+                            ui.separator();
+                            if popup_menu_item(ui, palette, icon::COPY, "Duplicate", None, false)
+                                .clicked()
+                            {
+                                *ctx_bundle.deferred_dup_folder =
+                                    Some((ctx_bundle.col_idx, path.clone()));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                             if popup_menu_item(
                                 ui,
                                 palette,
@@ -1212,6 +1236,11 @@ fn render_filtered_nodes(
                 method,
                 url,
             } => {
+                let parent_path = &path[..path.len().saturating_sub(1)];
+                let parent_rel = folder_relative_path(ctx_bundle.collection_root, parent_path);
+                let is_read_only = ctx_bundle.permissions.is_some_and(|permissions| {
+                    request_is_read_only(ctx_bundle.entry, permissions, &parent_rel, name)
+                });
                 let req_ref = RequestRef {
                     collection_idx: ctx_bundle.col_idx,
                     path: path.clone(),
@@ -1273,7 +1302,8 @@ fn render_filtered_nodes(
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             method_badge(ui, palette, method);
-                            let label_w = ui.available_width().max(24.0);
+                            let lock_reserve = if is_read_only { 18.0 } else { 0.0 };
+                            let label_w = (ui.available_width() - lock_reserve).max(24.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(label_w, 20.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1293,6 +1323,17 @@ fn render_filtered_nodes(
                                     );
                                 },
                             );
+                            if is_read_only {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(icon::LOCK_SIMPLE)
+                                            .size(11.5)
+                                            .color(palette.warning),
+                                    )
+                                    .selectable(false),
+                                )
+                                .on_hover_text("Read-only for your role");
+                            }
                         });
                     });
 
@@ -1337,44 +1378,50 @@ fn render_filtered_nodes(
                             *ctx_bundle.deferred_open = Some(req_ref.clone());
                             ui.memory_mut(|m| m.close_popup());
                         }
-                        if popup_menu_item(ui, palette, icon::COPY, "Duplicate", None, false)
-                            .clicked()
-                        {
-                            *ctx_bundle.deferred_duplicate = Some(req_ref.clone());
-                            ui.memory_mut(|m| m.close_popup());
-                        }
                         if popup_menu_item(ui, palette, icon::CODE, "Copy as cURL", None, false)
                             .clicked()
                         {
                             *ctx_bundle.deferred_copy_curl = Some(req_ref.clone());
                             ui.memory_mut(|m| m.close_popup());
                         }
-                        if popup_menu_item(
-                            ui,
-                            palette,
-                            icon::PENCIL_SIMPLE,
-                            "Rename",
-                            None,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            *ctx_bundle.prompt_modal = Some(PromptModalState::new(
-                                PromptAction::RenameItem {
-                                    collection_idx: ctx_bundle.col_idx,
-                                    path: path.clone(),
-                                },
-                                "Rename Request",
-                                display_name.to_string(),
-                            ));
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        ui.separator();
-                        if popup_menu_item(ui, palette, icon::TRASH, "Delete", None, true)
+                        if is_read_only {
+                            ui.separator();
+                            caption(ui, palette, "Read-only for your role");
+                        } else {
+                            if popup_menu_item(ui, palette, icon::COPY, "Duplicate", None, false)
+                                .clicked()
+                            {
+                                *ctx_bundle.deferred_duplicate = Some(req_ref.clone());
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if popup_menu_item(
+                                ui,
+                                palette,
+                                icon::PENCIL_SIMPLE,
+                                "Rename",
+                                None,
+                                false,
+                            )
                             .clicked()
-                        {
-                            *ctx_bundle.deferred_delete = Some((ctx_bundle.col_idx, path.clone()));
-                            ui.memory_mut(|m| m.close_popup());
+                            {
+                                *ctx_bundle.prompt_modal = Some(PromptModalState::new(
+                                    PromptAction::RenameItem {
+                                        collection_idx: ctx_bundle.col_idx,
+                                        path: path.clone(),
+                                    },
+                                    "Rename Request",
+                                    display_name.to_string(),
+                                ));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            if popup_menu_item(ui, palette, icon::TRASH, "Delete", None, true)
+                                .clicked()
+                            {
+                                *ctx_bundle.deferred_delete =
+                                    Some((ctx_bundle.col_idx, path.clone()));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
                     },
                 );
@@ -1795,36 +1842,121 @@ fn render_search_box(
     query: &mut String,
     hint: &str,
 ) {
-    let width = ui.available_width();
+    let outer_w = ui.available_width().max(120.0);
+    let inner_w = (outer_w - 18.0).max(80.0);
     egui::Frame::new()
         .fill(palette.bg_surface)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.set_width((width - 18.0).max(80.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(icon::MAGNIFYING_GLASS)
-                        .size(13.0)
-                        .color(palette.text_muted),
-                );
-                let clear_w = if query.is_empty() { 0.0 } else { 20.0 };
-                let edit_w = (ui.available_width() - clear_w).max(40.0);
-                ui.add(
-                    egui::TextEdit::singleline(query)
-                        .id_salt(id_salt)
-                        .frame(false)
-                        .hint_text(RichText::new(hint).color(palette.text_muted))
-                        .desired_width(edit_w),
-                );
-                if !query.is_empty() && icon_button(ui, palette, icon::X, "Clear search").clicked() {
-                    query.clear();
-                }
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(icon::MAGNIFYING_GLASS)
+                            .size(13.0)
+                            .color(palette.text_muted),
+                    );
+                    let clear_reserve = if query.is_empty() { 0.0 } else { 24.0 };
+                    let edit_w = (ui.available_width() - clear_reserve).max(40.0);
+                    ui.add_sized(
+                        egui::vec2(edit_w, 20.0),
+                        egui::TextEdit::singleline(query)
+                            .id_salt(id_salt)
+                            .frame(false)
+                            .clip_text(true)
+                            .hint_text(RichText::new(hint).color(palette.text_muted))
+                            .desired_width(edit_w),
+                    );
+                    if !query.is_empty() {
+                        let (clear_rect, clear_resp) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                        let clear_resp = clear_resp
+                            .on_hover_text("Clear search")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if ui.is_rect_visible(clear_rect) {
+                            if clear_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    clear_rect,
+                                    CornerRadius::same(4),
+                                    palette.bg_hover,
+                                );
+                            }
+                            ui.painter().text(
+                                clear_rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::X,
+                                FontId::proportional(12.5),
+                                if clear_resp.hovered() {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                        }
+                        if clear_resp.clicked() {
+                            query.clear();
+                        }
+                    }
+                },
+            );
         });
 }
 
 #[allow(dead_code)]
 fn _unused_folder_check(_f: &Folder, _i: &Item) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cottonapi_core::{Collection, Method, Request};
+
+    #[test]
+    fn typing_in_collection_search_does_not_auto_expand_sidebar() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let mut state = WorkspaceState::new();
+        state.sidebar_width = 260.0;
+        let mut col = Collection::new("Arctic QRIS Service");
+        col.root.items.push(Item::Request(Box::new(Request::new(
+            "Get Image",
+            Method::new("GET"),
+            "{{arctic}}/api/v1/image-qris/get-image",
+        ))));
+        state.add_collection(col, None, "memory");
+
+        let queries = [
+            "",
+            "a",
+            "arctic",
+            "arctic-qris-service-very-long-search-query-exceeding-sidebar-width-1234567890",
+        ];
+
+        for query in queries {
+            state.search_query = query.to_string();
+            for _ in 0..3 {
+                let mut actions = Vec::new();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    render_activity_rail(ctx, palette, &mut state, &mut actions);
+                    render_sidebar_panel(ctx, palette, &mut state, &mut actions);
+                    egui::CentralPanel::default().show(ctx, |_ui| {});
+                });
+                assert!(
+                    (state.sidebar_width - 260.0).abs() <= 1.0,
+                    "sidebar expanded to {} for query `{query}`",
+                    state.sidebar_width
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use cottonapi_core::{Collection, Folder, Item, Request};
+use cottonapi_core::{Collection, Folder, Item, Request, Variable};
 use cottonapi_engine::ExecutionContext;
 use cottonapi_team::resolve::resolve_collection;
 use cottonapi_team::secrets::{
@@ -139,11 +139,30 @@ fn merge_request_with_resolved(tab_request: &Request, resolved: Option<&Request>
     let mut request = tab_request.clone();
 
     if let Some(resolved) = resolved {
-        request.variables = resolved.variables.clone();
-        request.post_response_variables = resolved.post_response_variables.clone();
+        request.variables = merge_variable_list(&request.variables, &resolved.variables);
+        request.post_response_variables = merge_variable_list(
+            &request.post_response_variables,
+            &resolved.post_response_variables,
+        );
     }
 
     request
+}
+
+fn merge_variable_list(tab_vars: &[Variable], resolved_vars: &[Variable]) -> Vec<Variable> {
+    let mut merged = tab_vars.to_vec();
+
+    for resolved_var in resolved_vars {
+        if let Some(existing) = merged.iter_mut().find(|var| var.name == resolved_var.name) {
+            if existing.secret || resolved_var.secret || existing.value.is_empty() {
+                existing.value = resolved_var.value.clone();
+            }
+        } else {
+            merged.push(resolved_var.clone());
+        }
+    }
+
+    merged
 }
 
 #[derive(Clone, Default)]
@@ -387,10 +406,32 @@ mod tests {
             merged.body,
             Body::raw(RawLanguage::Json, "{\"edited\":true}")
         );
-        assert_eq!(merged.variables, resolved.variables);
+        assert_eq!(merged.variables.len(), 2);
+        assert_eq!(merged.variables[0], Variable::new("tab_only", "tab-value"));
+        assert_eq!(merged.variables[1], resolved.variables[0]);
         assert_eq!(
             merged.post_response_variables,
             resolved.post_response_variables
         );
+    }
+
+    #[test]
+    fn merged_request_overlays_secret_over_empty_tab_variable() {
+        let mut tab_request = Request::new("Ping", Method::new("GET"), "https://api.example.test");
+        tab_request.variables.push(Variable {
+            secret: true,
+            ..Variable::new("api_key", "")
+        });
+
+        let mut resolved = Request::new("Ping", Method::new("GET"), "https://api.example.test");
+        resolved.variables.push(Variable {
+            secret: true,
+            ..Variable::new("api_key", "resolved-key")
+        });
+
+        let merged = merge_request_with_resolved(&tab_request, Some(&resolved));
+
+        assert_eq!(merged.variables.len(), 1);
+        assert_eq!(merged.variables[0].value, "resolved-key");
     }
 }

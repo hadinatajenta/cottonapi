@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use cottonapi_team::git::complete_conflict_resolution;
+use cottonapi_team::git::runner::GitRunner;
 use cottonapi_team::layout::write_collection_over;
 use cottonapi_team::merge::{
     clear_merge_state, load_merge_state, merge_state_path, resolve_conflicts, ConflictKind,
@@ -234,13 +236,18 @@ fn apply_resolution(form: &ResolveFormState, state: &mut WorkspaceState) -> Resu
     let mut resolved =
         resolve_conflicts(&form.merge, &resolutions).map_err(|error| error.to_string())?;
     write_collection_over(&mut resolved, &repository).map_err(|error| error.to_string())?;
+    complete_conflict_resolution(&GitRunner::new(&repository))
+        .map_err(|error| error.message)?;
 
     let Some(entry) = state.collections.get_mut(form.collection_idx) else {
         return Err(String::from("Collection not found"));
     };
     entry.collection = resolved;
 
-    clear_merge_state(&merge_state_path(&repository)).map_err(|error| error.to_string())
+    clear_merge_state(&merge_state_path(&repository)).map_err(|error| error.to_string())?;
+    crate::views::team_perms::invalidate_cache(&repository);
+    crate::views::team_git::refresh_status(&repository);
+    Ok(())
 }
 
 fn repository(entry: &CollectionEntry) -> Option<&Path> {

@@ -7,7 +7,10 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 
-use crate::autocomplete::{maybe_assertion_autocomplete, maybe_var_autocomplete};
+use crate::autocomplete::{
+    consumed_enter_for, is_popup_active_for, maybe_assertion_autocomplete, maybe_var_autocomplete,
+    maybe_var_hover_tooltip,
+};
 use crate::highlight::{highlight_json, highlight_plain, highlight_xml};
 use crate::state::{
     pretty_json_if_valid, sync_path_params_from_url, sync_query_to_url, sync_url_to_query,
@@ -18,9 +21,9 @@ use crate::theme::{
 };
 use crate::ui_kit::{
     caption, col_rects, danger_button, draw_table_row_frame, field_label, ghost_button, icon,
-    icon_button, kv_table, password_input, pill, primary_button, secondary_button,
-    styled_text_input, table_cell_text, table_container, table_header_cell, underline_tab,
-    KvTableConfig,
+    icon_button, kv_table, password_input_output, pill, primary_button, secondary_button,
+    show_sized_text_edit, styled_text_input, styled_text_input_output, table_cell_text,
+    table_cell_text_output, table_container, table_header_cell, underline_tab, KvTableConfig,
 };
 use crate::views::UiAction;
 
@@ -168,7 +171,7 @@ fn render_request_bar(
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
-            ui.set_width((avail_w - 14.0).max(220.0));
+            ui.set_width((avail_w - 12.0).max(220.0));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -207,31 +210,44 @@ fn render_request_bar(
                     Stroke::new(1.0, palette.divider),
                 );
 
-                let send_btn_w = 88.0;
-                let url_w = (ui.available_width() - send_btn_w - 14.0).max(80.0);
+                let url_id = ui.make_persistent_id(("req_url", tab.id));
+                if ui.memory(|m| m.has_focus(url_id)) {
+                    if let Some(pasted_curl) =
+                        ui.ctx().input_mut(|i| crate::views::take_pasted_curl(&mut i.events))
+                    {
+                        actions.push(UiAction::ApplyCurlToActiveTab(pasted_curl));
+                    }
+                }
+                let action_btn_w = if is_in_flight { 82.0 } else { 72.0 };
+                let url_w = (ui.available_width() - action_btn_w - 6.0).max(80.0);
                 let text_color = palette.text_primary;
                 let mut url_layouter = |ui: &Ui, string: &str, _wrap_width: f32| {
                     let font = FontId::new(12.5, FontFamily::Monospace);
                     let job = highlight_template_vars(string, font, palette, text_color);
                     ui.fonts(|f| f.layout_job(job))
                 };
-                let url_resp = ui.add_sized(
+                let url_output = show_sized_text_edit(
+                    ui,
                     egui::vec2(url_w, 26.0),
                     egui::TextEdit::singleline(&mut tab.request.url)
-                        .id_salt(("req_url", tab.id))
+                        .id(url_id)
                         .frame(false)
+                        .clip_text(true)
                         .hint_text(
-                            RichText::new("https://api.example.com/{{version}}/users/:id")
-                                .color(palette.text_muted),
+                            RichText::new(
+                                "https://api.example.com/{{version}}/users/:id  (or paste cURL)",
+                            )
+                            .color(palette.text_muted),
                         )
                         .layouter(&mut url_layouter),
                 );
+                let url_resp = &url_output.response;
                 if url_resp.changed() {
                     sync_url_to_query(&mut tab.request);
                     sync_path_params_from_url(&mut tab.request);
                     tab.dirty = true;
                 }
-                if maybe_var_autocomplete(
+                let url_ac_handled = maybe_var_autocomplete(
                     ui,
                     palette,
                     url_resp.id,
@@ -239,34 +255,42 @@ fn render_request_bar(
                     url_resp.has_focus(),
                     &mut tab.request.url,
                     active_vars,
-                ) {
+                );
+                if url_ac_handled {
                     sync_url_to_query(&mut tab.request);
                     sync_path_params_from_url(&mut tab.request);
                     tab.dirty = true;
                 }
+                maybe_var_hover_tooltip(ui, palette, &url_output, &tab.request.url, active_vars);
                 if url_resp.lost_focus()
+                    && !url_ac_handled
+                    && !consumed_enter_for(ui.ctx(), url_resp.id)
+                    && !is_popup_active_for(ui.ctx(), url_resp.id)
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && !is_in_flight
+                    && !tab.request.url.trim().is_empty()
                 {
                     actions.push(UiAction::SendActiveRequest);
                 }
 
-                if is_in_flight {
-                    if danger_button(ui, palette, icon::STOP, "Cancel", true).clicked() {
-                        actions.push(UiAction::CancelActiveRequest);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_in_flight {
+                        if danger_button(ui, palette, icon::STOP, "Cancel", true).clicked() {
+                            actions.push(UiAction::CancelActiveRequest);
+                        }
+                    } else if primary_button(
+                        ui,
+                        palette,
+                        icon::PAPER_PLANE_TILT,
+                        "Send",
+                        !tab.request.url.trim().is_empty(),
+                    )
+                    .on_hover_text("Send Request (⌘↩)")
+                    .clicked()
+                    {
+                        actions.push(UiAction::SendActiveRequest);
                     }
-                } else if primary_button(
-                    ui,
-                    palette,
-                    icon::PAPER_PLANE_TILT,
-                    "Send",
-                    !tab.request.url.trim().is_empty(),
-                )
-                .on_hover_text("Send Request (⌘↩)")
-                .clicked()
-                {
-                    actions.push(UiAction::SendActiveRequest);
-                }
+                });
             });
         });
 }
@@ -787,7 +811,8 @@ fn render_body_tab(
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     let inner_w = (avail_w - 18.0).max(160.0);
-                    let response = ui.add_sized(
+                    let output = show_sized_text_edit(
+                        ui,
                         egui::vec2(inner_w, editor_min_h),
                         egui::TextEdit::multiline(content)
                             .id_salt(("raw_body", tab.id))
@@ -795,6 +820,7 @@ fn render_body_tab(
                             .code_editor()
                             .layouter(&mut layouter),
                     );
+                    let response = &output.response;
                     if response.changed() {
                         tab.dirty = true;
                     }
@@ -809,6 +835,7 @@ fn render_body_tab(
                     ) {
                         tab.dirty = true;
                     }
+                    maybe_var_hover_tooltip(ui, palette, &output, content, active_vars);
                 });
         }
         Body::Graphql { query, variables } => {
@@ -821,13 +848,15 @@ fn render_body_tab(
                 .corner_radius(CornerRadius::same(RADIUS_CONTROL))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    let response = ui.add_sized(
+                    let output = show_sized_text_edit(
+                        ui,
                         egui::vec2((avail_w - 18.0).max(160.0), q_h),
                         egui::TextEdit::multiline(query)
                             .id_salt(("gql_query", tab.id))
                             .frame(false)
                             .code_editor(),
                     );
+                    let response = &output.response;
                     if response.changed() {
                         tab.dirty = true;
                     }
@@ -842,6 +871,7 @@ fn render_body_tab(
                     ) {
                         tab.dirty = true;
                     }
+                    maybe_var_hover_tooltip(ui, palette, &output, query, active_vars);
                 });
             ui.add_space(10.0);
             field_label(ui, palette, "Variables (JSON)");
@@ -858,7 +888,8 @@ fn render_body_tab(
                 .corner_radius(CornerRadius::same(RADIUS_CONTROL))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    let response = ui.add_sized(
+                    let output = show_sized_text_edit(
+                        ui,
                         egui::vec2((avail_w - 18.0).max(160.0), (editor_min_h * 0.34).max(80.0)),
                         egui::TextEdit::multiline(&mut vars_str)
                             .id_salt(("gql_vars", tab.id))
@@ -866,6 +897,7 @@ fn render_body_tab(
                             .code_editor()
                             .layouter(&mut layouter),
                     );
+                    let response = &output.response;
                     let auto_closed = maybe_var_autocomplete(
                         ui,
                         palette,
@@ -875,6 +907,7 @@ fn render_body_tab(
                         &mut vars_str,
                         active_vars,
                     );
+                    maybe_var_hover_tooltip(ui, palette, &output, &vars_str, active_vars);
                     if response.changed() || auto_closed {
                         *variables = if vars_str.trim().is_empty() {
                             None
@@ -1039,18 +1072,7 @@ fn render_script_tab(
     }
 }
 
-pub fn render_script_editor(
-    ui: &mut Ui,
-    palette: Palette,
-    id_salt: impl std::hash::Hash + Copy,
-    active_sub: &mut ScriptSubTab,
-    scripts: &mut Scripts,
-    scope_hint: &str,
-) -> bool {
-    render_script_editor_with_vars(ui, palette, id_salt, active_sub, scripts, scope_hint, &[])
-}
-
-fn render_script_editor_with_vars(
+pub fn render_script_editor_with_vars(
     ui: &mut Ui,
     palette: Palette,
     id_salt: impl std::hash::Hash + Copy,
@@ -1261,7 +1283,8 @@ fn render_script_editor_with_vars(
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             let inner_w = (avail_w - 20.0).max(160.0);
-            let response = ui.add_sized(
+            let output = show_sized_text_edit(
+                ui,
                 egui::vec2(inner_w, editor_h),
                 egui::TextEdit::multiline(&mut text)
                     .id_salt((id_salt, *active_sub as u8))
@@ -1269,6 +1292,7 @@ fn render_script_editor_with_vars(
                     .code_editor()
                     .hint_text(hint),
             );
+            let response = &output.response;
             let auto_closed = maybe_var_autocomplete(
                 ui,
                 palette,
@@ -1278,6 +1302,7 @@ fn render_script_editor_with_vars(
                 &mut text,
                 active_vars,
             );
+            maybe_var_hover_tooltip(ui, palette, &output, &text, active_vars);
             if response.changed() || auto_closed {
                 *slot = if text.trim().is_empty() {
                     None
@@ -1483,7 +1508,7 @@ fn render_multipart_table(
                 });
             } else {
                 let val_id = base_id.with(("val", idx));
-                let val_resp = table_cell_text(
+                let val_output = table_cell_text_output(
                     ui,
                     palette,
                     cols[3],
@@ -1494,6 +1519,7 @@ fn render_multipart_table(
                     false,
                     None,
                 );
+                let val_resp = &val_output.response;
                 if val_resp.changed() {
                     changed = true;
                 }
@@ -1508,6 +1534,7 @@ fn render_multipart_table(
                 ) {
                     changed = true;
                 }
+                maybe_var_hover_tooltip(ui, palette, &val_output, &part.value, active_vars);
             }
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cols[4]), |ui| {
@@ -1673,7 +1700,7 @@ fn render_auth_tab(
         }
         Auth::Bearer { token } => {
             field_label(ui, palette, "Token");
-            let resp = password_input(
+            let output = password_input_output(
                 ui,
                 palette,
                 ("auth_bearer_token", tab.id),
@@ -1682,6 +1709,7 @@ fn render_auth_tab(
                 "{{token}}",
                 field_w,
             );
+            let resp = &output.response;
             if resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -1695,10 +1723,13 @@ fn render_auth_tab(
             {
                 tab.dirty = true;
             }
+            if tab.show_auth_secret {
+                maybe_var_hover_tooltip(ui, palette, &output, token, active_vars);
+            }
         }
         Auth::Basic { username, password } => {
             field_label(ui, palette, "Username");
-            let u_resp = styled_text_input(
+            let u_output = styled_text_input_output(
                 ui,
                 palette,
                 ("auth_basic_user", tab.id),
@@ -1706,6 +1737,7 @@ fn render_auth_tab(
                 "username",
                 field_w,
             );
+            let u_resp = &u_output.response;
             if u_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -1719,9 +1751,10 @@ fn render_auth_tab(
             {
                 tab.dirty = true;
             }
+            maybe_var_hover_tooltip(ui, palette, &u_output, username, active_vars);
             ui.add_space(8.0);
             field_label(ui, palette, "Password");
-            let p_resp = password_input(
+            let p_output = password_input_output(
                 ui,
                 palette,
                 ("auth_basic_pass", tab.id),
@@ -1730,6 +1763,7 @@ fn render_auth_tab(
                 "password",
                 field_w,
             );
+            let p_resp = &p_output.response;
             if p_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -1743,6 +1777,9 @@ fn render_auth_tab(
             {
                 tab.dirty = true;
             }
+            if tab.show_auth_secret {
+                maybe_var_hover_tooltip(ui, palette, &p_output, password, active_vars);
+            }
         }
         Auth::ApiKey {
             key,
@@ -1750,7 +1787,7 @@ fn render_auth_tab(
             placement,
         } => {
             field_label(ui, palette, "Key Name");
-            let k_resp = styled_text_input(
+            let k_output = styled_text_input_output(
                 ui,
                 palette,
                 ("auth_apikey_name", tab.id),
@@ -1758,6 +1795,7 @@ fn render_auth_tab(
                 "X-API-Key",
                 field_w,
             );
+            let k_resp = &k_output.response;
             if k_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -1771,9 +1809,10 @@ fn render_auth_tab(
             {
                 tab.dirty = true;
             }
+            maybe_var_hover_tooltip(ui, palette, &k_output, key, active_vars);
             ui.add_space(8.0);
             field_label(ui, palette, "Value");
-            let v_resp = password_input(
+            let v_output = password_input_output(
                 ui,
                 palette,
                 ("auth_apikey_val", tab.id),
@@ -1782,6 +1821,7 @@ fn render_auth_tab(
                 "{{api_key}}",
                 field_w,
             );
+            let v_resp = &v_output.response;
             if v_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -1794,6 +1834,9 @@ fn render_auth_tab(
                 )
             {
                 tab.dirty = true;
+            }
+            if tab.show_auth_secret {
+                maybe_var_hover_tooltip(ui, palette, &v_output, value, active_vars);
             }
             ui.add_space(8.0);
             field_label(ui, palette, "Add to");
@@ -2142,5 +2185,159 @@ fn render_docs_tab(ui: &mut Ui, palette: Palette, tab: &mut RequestTabState) {
     {
         tab.request.docs = if docs.is_empty() { None } else { Some(docs) };
         tab.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cottonapi_core::Request;
+
+    #[test]
+    fn url_autocomplete_enter_accepts_without_triggering_send() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let vars = vec![Variable::new("arctic", "http://localhost:9090")];
+        let mut tab = RequestTabState::from_request(
+            1,
+            None,
+            Request::new("Get Image", Method::new("GET"), "{{"),
+        );
+
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw(), |ctx| {
+            crate::autocomplete::begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut actions = Vec::new();
+                render_request_bar(ui, palette, &mut tab, &vars, &mut actions);
+            });
+        });
+
+        let mut actions = Vec::new();
+        let _ = ctx.run(raw(), |ctx| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &[], &mut actions);
+            });
+        });
+
+        let mut click_url = raw();
+        click_url.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(160.0, 56.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_url.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(160.0, 56.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click_url, |ctx| {
+            crate::autocomplete::begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &vars, &mut actions);
+            });
+        });
+
+        let _ = ctx.run(raw(), |ctx| {
+            crate::autocomplete::begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &vars, &mut actions);
+            });
+        });
+
+        let mut key_raw = raw();
+        key_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(key_raw, |ctx| {
+            crate::autocomplete::begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &vars, &mut actions);
+            });
+        });
+
+        assert_eq!(tab.request.url, "{{arctic}}");
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, UiAction::SendActiveRequest)),
+            "pressing Enter to accept autocomplete must not trigger SendActiveRequest"
+        );
+    }
+
+    #[test]
+    fn pasting_curl_into_url_bar_emits_apply_action_without_corrupting_url() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let mut tab = RequestTabState::from_request(
+            42,
+            None,
+            Request::new("New Request", Method::new("GET"), "https://old.example/api"),
+        );
+
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+
+        let _ = ctx.run(raw(), |ctx| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &[], &mut actions);
+            });
+        });
+
+        let mut click_url = raw();
+        click_url.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(160.0, 56.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_url.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(160.0, 56.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(click_url, |ctx| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &[], &mut actions);
+            });
+        });
+
+        let curl_cmd = "curl -X POST https://api.example.com/v1/pay \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"ok\":true}'";
+        let mut paste_raw = raw();
+        paste_raw.events.push(egui::Event::Paste(curl_cmd.to_string()));
+        let mut actions = Vec::new();
+        let _ = ctx.run(paste_raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_request_bar(ui, palette, &mut tab, &[], &mut actions);
+            });
+        });
+
+        assert_eq!(tab.request.url, "https://old.example/api");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            UiAction::ApplyCurlToActiveTab(raw) if raw == curl_cmd
+        )));
     }
 }

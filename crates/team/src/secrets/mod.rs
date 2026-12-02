@@ -192,7 +192,7 @@ fn clear_variables(variables: &mut [Variable]) {
     }
 }
 
-fn join_path(parent_path: &str, name: &str) -> String {
+pub(crate) fn join_path(parent_path: &str, name: &str) -> String {
     if parent_path.is_empty() {
         name.to_string()
     } else {
@@ -200,7 +200,7 @@ fn join_path(parent_path: &str, name: &str) -> String {
     }
 }
 
-fn locator(id: Option<&str>, path: &str) -> String {
+pub(crate) fn locator(id: Option<&str>, path: &str) -> String {
     match id {
         Some(id) if !id.is_empty() => id.to_string(),
         _ => path.to_string(),

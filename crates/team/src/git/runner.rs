@@ -44,13 +44,26 @@ impl GitRunner {
     }
 
     pub fn run(&self, args: &[&str]) -> Result<GitOutput, GitError> {
-        let output = Command::new("git")
+        self.run_with_env(args, &[])
+    }
+
+    pub fn run_with_env(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<GitOutput, GitError> {
+        let mut command = Command::new("git");
+        command
             .args(args)
             .current_dir(&self.repository)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env_remove("GIT_ASKPASS")
             .env("GCM_INTERACTIVE", "never")
-            .env("LC_ALL", "C")
+            .env("LC_ALL", "C");
+        for &(key, value) in extra_env {
+            command.env(key, value);
+        }
+        let output = command
             .output()
             .map_err(|error| self.spawn_error(args, error))?;
 
@@ -62,7 +75,15 @@ impl GitRunner {
     }
 
     pub fn run_checked(&self, args: &[&str]) -> Result<String, GitError> {
-        let output = self.run(args)?;
+        self.run_checked_with_env(args, &[])
+    }
+
+    pub fn run_checked_with_env(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<String, GitError> {
+        let output = self.run_with_env(args, extra_env)?;
         if output.code == Some(0) {
             return Ok(output.stdout.trim_end().to_string());
         }
@@ -113,11 +134,11 @@ pub fn classify_error(stderr: &str) -> GitErrorKind {
     if message.contains("not a git repository") {
         return GitErrorKind::NotRepository;
     }
-    if contains_any(&message, &OFFLINE_PATTERNS) {
-        return GitErrorKind::Offline;
-    }
     if contains_any(&message, &AUTH_PATTERNS) {
         return GitErrorKind::Auth;
+    }
+    if contains_any(&message, &OFFLINE_PATTERNS) {
+        return GitErrorKind::Offline;
     }
     if contains_any(&message, &CONFLICT_PATTERNS) {
         return GitErrorKind::Conflict;
@@ -139,12 +160,14 @@ const OFFLINE_PATTERNS: [&str; 7] = [
     "does not appear to be a git repository",
 ];
 
-const AUTH_PATTERNS: [&str; 5] = [
+const AUTH_PATTERNS: [&str; 7] = [
     "authentication failed",
     "could not read username",
     "permission denied (publickey)",
     "terminal prompts disabled",
     "invalid username or password",
+    "returned error: 401",
+    "returned error: 403",
 ];
 
 const CONFLICT_PATTERNS: [&str; 4] = ["conflict", "could not apply", "needs merge", "unmerged"];
@@ -340,9 +363,24 @@ mod tests {
 
     #[test]
     fn classify_error_keeps_precedence_order() {
-        let offline_before_auth =
+        let auth_with_unable_to_access =
             "fatal: unable to access 'https://example.test/repo.git/': Authentication failed";
-        assert_eq!(classify_error(offline_before_auth), GitErrorKind::Offline);
+        assert_eq!(
+            classify_error(auth_with_unable_to_access),
+            GitErrorKind::Auth
+        );
+
+        let http_401 =
+            "fatal: unable to access 'https://example.test/repo.git/': The requested URL returned error: 401";
+        assert_eq!(classify_error(http_401), GitErrorKind::Auth);
+
+        let http_403 =
+            "fatal: unable to access 'https://example.test/repo.git/': The requested URL returned error: 403";
+        assert_eq!(classify_error(http_403), GitErrorKind::Auth);
+
+        let pure_offline =
+            "fatal: unable to access 'https://example.test/repo.git/': Could not resolve host: example.test";
+        assert_eq!(classify_error(pure_offline), GitErrorKind::Offline);
 
         let conflict_before_rejected =
             "error: could not apply 1a2b3c4... change\n! [rejected] main -> main";

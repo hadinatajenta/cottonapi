@@ -85,6 +85,34 @@ pub fn propose_changes(
 
     runner.run_checked(&["switch", "-c", &branch])?;
 
+    let mut committed = false;
+    match finish_proposal(
+        runner,
+        message,
+        &validated_paths,
+        &branch,
+        original_branch.as_deref(),
+        &mut committed,
+    ) {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            let _ = restore_branch(runner, original_branch.as_deref());
+            if !committed {
+                let _ = runner.run(&["branch", "-D", &branch]);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn finish_proposal(
+    runner: &GitRunner,
+    message: &str,
+    validated_paths: &[String],
+    branch: &str,
+    original_branch: Option<&str>,
+    committed: &mut bool,
+) -> Result<ProposalReport, GitError> {
     if !validated_paths.is_empty() {
         let mut add_args: Vec<&str> = Vec::with_capacity(validated_paths.len() + 2);
         add_args.push("add");
@@ -94,9 +122,9 @@ pub fn propose_changes(
     }
 
     if !has_staged_changes(runner)? {
-        restore_branch(runner, original_branch.as_deref())?;
+        restore_branch(runner, original_branch)?;
         return Ok(ProposalReport {
-            branch,
+            branch: branch.to_string(),
             committed: false,
             pushed: false,
             commit: None,
@@ -105,12 +133,13 @@ pub fn propose_changes(
 
     let commit_message = normalize_commit_message(message);
     runner.run_checked(&["commit", "-m", &commit_message])?;
-    runner.run_checked(&["push", "-u", "origin", &branch])?;
+    *committed = true;
+    runner.run_checked(&["push", "-u", "origin", branch])?;
     let commit = runner.run_checked(&["rev-parse", "HEAD"])?;
-    restore_branch(runner, original_branch.as_deref())?;
+    restore_branch(runner, original_branch)?;
 
     Ok(ProposalReport {
-        branch,
+        branch: branch.to_string(),
         committed: true,
         pushed: true,
         commit: Some(commit),
@@ -671,5 +700,34 @@ mod tests {
             .run_checked(&["log", "-1", "--format=%s", &report.branch])
             .unwrap();
         assert_eq!(subject, DEFAULT_MESSAGE);
+    }
+
+    #[test]
+    fn propose_restores_original_branch_when_push_fails() {
+        let fixture = ProposalFixture::new("push-fails");
+        fixture
+            .runner()
+            .run_checked(&[
+                "remote",
+                "set-url",
+                "origin",
+                "https://127.0.0.1:1/missing.git",
+            ])
+            .unwrap();
+        fixture.write("seed.req.json", "{\"offline\":true}\n");
+
+        let error = propose_changes(
+            fixture.runner(),
+            "failed push",
+            &[String::from("seed.req.json")],
+            "qa",
+            "sari",
+            "2026-12-01",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, crate::git::runner::GitErrorKind::Offline);
+        assert_eq!(fixture.current_branch(), "main");
+        assert!(fixture.local_branch_exists("qa/sari/2026-12-01"));
     }
 }

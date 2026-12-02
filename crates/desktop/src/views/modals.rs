@@ -195,23 +195,40 @@ fn render_import_modal(
 
                     ui.add_space(8.0);
 
-                    if import_option_card(
-                        ui,
-                        palette,
-                        icon::CLOCK_COUNTER_CLOCKWISE,
-                        palette.info,
-                        "HAR 1.2 Archive (.har)",
-                        "Browser DevTools network capture grouped by host",
-                    )
-                    .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("HAR Archive", &["har", "json"])
-                            .pick_file()
+                    ui.columns(2, |cols| {
+                        if import_option_card(
+                            &mut cols[0],
+                            palette,
+                            icon::CLOCK_COUNTER_CLOCKWISE,
+                            palette.info,
+                            "HAR 1.2 Archive (.har)",
+                            "Browser DevTools network capture grouped by host",
+                        )
+                        .clicked()
                         {
-                            actions.push(UiAction::ImportPath(path));
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("HAR Archive", &["har", "json"])
+                                .pick_file()
+                            {
+                                actions.push(UiAction::ImportPath(path));
+                            }
                         }
-                    }
+
+                        if import_option_card(
+                            &mut cols[1],
+                            palette,
+                            icon::USERS,
+                            palette.accent,
+                            "Team Collection Folder",
+                            "Git-backed CottonAPI team collection (cotton.json)",
+                        )
+                        .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                actions.push(UiAction::ImportPath(path));
+                            }
+                        }
+                    });
                 }
                 ImportTab::Curl => {
                     field_label(ui, palette, "Paste cURL Command");

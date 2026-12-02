@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cottonapi_core::{Folder, Item};
 use cottonapi_team::git::runner::GitRunner;
@@ -13,6 +16,29 @@ use crate::state::CollectionEntry;
 use crate::views::team_git::team_path;
 
 const SHARE_SCAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const PERMS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct CachedPermissions {
+    permissions: Arc<EntryPermissions>,
+    loaded_at: Instant,
+}
+
+fn cache() -> &'static Mutex<BTreeMap<PathBuf, CachedPermissions>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedPermissions>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn lock_cache() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, CachedPermissions>> {
+    match cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub fn invalidate_cache(repository: &Path) {
+    lock_cache().remove(repository);
+}
 
 pub struct EntryPermissions {
     pub user: String,
@@ -157,10 +183,28 @@ pub fn current_user(repository: &Path) -> String {
     String::from("unknown")
 }
 
-pub fn for_entry(entry: &CollectionEntry) -> Option<EntryPermissions> {
+pub fn for_entry(entry: &CollectionEntry) -> Option<Arc<EntryPermissions>> {
     let repository = team_path(entry)?;
+    let now = Instant::now();
+    {
+        let cache = lock_cache();
+        if let Some(cached) = cache.get(repository) {
+            if now.saturating_duration_since(cached.loaded_at) < PERMS_CACHE_TTL {
+                return Some(Arc::clone(&cached.permissions));
+            }
+        }
+    }
+
     let user = current_user(repository);
-    for_entry_with_user(entry, &user)
+    let permissions = Arc::new(for_entry_with_user(entry, &user)?);
+    lock_cache().insert(
+        repository.to_path_buf(),
+        CachedPermissions {
+            permissions: Arc::clone(&permissions),
+            loaded_at: now,
+        },
+    );
+    Some(permissions)
 }
 
 fn for_entry_with_user(entry: &CollectionEntry, user: &str) -> Option<EntryPermissions> {
@@ -184,6 +228,25 @@ pub fn folder_is_read_only(
         String::from("folder.json")
     } else {
         format!("{normalized}/folder.json")
+    };
+
+    !permissions
+        .checker
+        .can(&permissions.user, Permission::Edit, &probe)
+}
+
+pub fn request_is_read_only(
+    _entry: &CollectionEntry,
+    permissions: &EntryPermissions,
+    folder_path: &str,
+    request_name: &str,
+) -> bool {
+    let normalized = folder_path.trim().trim_matches('/').replace('\\', "/");
+    let file_name = format!("{}.req.json", slugify(request_name));
+    let probe = if normalized.is_empty() {
+        file_name
+    } else {
+        format!("{normalized}/{file_name}")
     };
 
     !permissions
@@ -542,5 +605,26 @@ mod tests {
             .expect_err("traversal must be rejected");
 
         assert!(error.contains("../outside.txt"));
+    }
+
+    #[test]
+    fn request_is_read_only_blocks_requests_inside_protected_folder() {
+        let repository = TempRepository::new("request-read-only");
+        repository.write_config(&TeamConfig::default());
+        let entry = repository.entry();
+        let qa = for_entry_with_user(&entry, "qa").expect("qa permissions");
+        let config = TeamConfig {
+            members: vec![TeamMember {
+                name: String::from("sari"),
+                role: String::from("developer"),
+            }],
+            ..TeamConfig::default()
+        };
+        repository.write_config(&config);
+        let dev = for_entry_with_user(&entry, "sari").expect("dev permissions");
+
+        assert!(request_is_read_only(&entry, &qa, "auth", "Login"));
+        assert!(!request_is_read_only(&entry, &qa, "orders", "Create Order"));
+        assert!(!request_is_read_only(&entry, &dev, "auth", "Login"));
     }
 }

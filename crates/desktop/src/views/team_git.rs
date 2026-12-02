@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use cottonapi_team::git::runner::{GitError, GitErrorKind, GitRunner};
 use cottonapi_team::git::status::{read_status, RepoStatus};
 use cottonapi_team::git::sync::{
-    fetch, is_offline_error, pull_updates, share_changes, undo_last_update, UndoConfirmation,
+    complete_conflict_resolution, fetch, is_offline_error, prepare_conflict_merge, pull_updates,
+    share_changes, undo_last_update, UndoConfirmation,
 };
 use cottonapi_team::git::{create_pull_request, propose_changes, utc_date_now, PullRequestOutcome};
-use cottonapi_team::layout::read_collection;
+use cottonapi_team::layout::{read_collection, write_collection_over};
+use cottonapi_team::merge::{merge_state_path, save_merge_state};
 use cottonapi_team::perms::Permission;
 use cottonapi_team::scanner::SecretFinding;
 use eframe::egui;
@@ -135,7 +137,7 @@ fn fetch_repository(path: &Path) {
     }
 }
 
-fn refresh_status(path: &Path) {
+pub(crate) fn refresh_status(path: &Path) {
     let outcome = read_status(&GitRunner::new(path));
     let mut registry = lock_registry();
     let cached = registry.entry(path.to_path_buf()).or_default();
@@ -254,7 +256,7 @@ fn badge_text(
     None
 }
 
-pub fn pull_now(state: &mut WorkspaceState, collection_idx: usize) {
+pub fn pull_now(ctx: &egui::Context, state: &mut WorkspaceState, collection_idx: usize) {
     let path = match state.collections.get(collection_idx) {
         Some(entry) => team_path(entry).map(Path::to_path_buf),
         None => {
@@ -274,9 +276,14 @@ pub fn pull_now(state: &mut WorkspaceState, collection_idx: usize) {
     let runner = GitRunner::new(&path);
     match pull_updates(&runner) {
         Ok(report) if report.conflicts => {
-            state.set_toast(
-                ToastTone::Warning,
-                "Conflicts detected. Resolve in the conflict resolver.",
+            handle_pull_conflict(
+                ctx,
+                state,
+                collection_idx,
+                &path,
+                &runner,
+                report.backup_tag.as_deref(),
+                report.upstream_ref.as_deref(),
             );
         }
         Ok(report) if report.changed_files == 0 => {
@@ -302,10 +309,76 @@ pub fn pull_now(state: &mut WorkspaceState, collection_idx: usize) {
         Err(error) => state.set_toast(ToastTone::Error, guidance(&error)),
     }
 
+    crate::views::team_perms::invalidate_cache(&path);
     refresh_status(&path);
 }
 
-pub fn open_share_form(ctx: &egui::Context, collection_idx: usize, state: &WorkspaceState) {
+fn handle_pull_conflict(
+    ctx: &egui::Context,
+    state: &mut WorkspaceState,
+    collection_idx: usize,
+    path: &Path,
+    runner: &GitRunner,
+    backup_tag: Option<&str>,
+    upstream_ref: Option<&str>,
+) {
+    let (Some(tag), Some(upstream)) = (backup_tag, upstream_ref) else {
+        state.set_toast(
+            ToastTone::Warning,
+            "Conflicts detected. Resolve manually or use Undo last update.",
+        );
+        return;
+    };
+
+    match prepare_conflict_merge(runner, tag, upstream) {
+        Ok(Some(merge)) if !merge.conflicts.is_empty() => {
+            match save_merge_state(&merge_state_path(path), &merge) {
+                Ok(()) => {
+                    crate::views::team_merge::open_resolver(ctx, state, collection_idx);
+                    state.set_toast(
+                        ToastTone::Warning,
+                        "Conflicts detected. Resolve in the conflict resolver.",
+                    );
+                }
+                Err(error) => {
+                    state.set_toast(
+                        ToastTone::Error,
+                        format!("Could not save merge state: {error}"),
+                    );
+                }
+            }
+        }
+        Ok(Some(mut merge)) => {
+            let outcome = write_collection_over(&mut merge.merged, path)
+                .map_err(|error| error.to_string())
+                .and_then(|_| {
+                    complete_conflict_resolution(runner).map_err(|error| guidance(&error))
+                });
+            match outcome {
+                Ok(_) => {
+                    if let Some(entry) = state.collections.get_mut(collection_idx) {
+                        entry.collection = merge.merged;
+                    }
+                    state.set_toast(ToastTone::Success, "Updates merged cleanly");
+                }
+                Err(error) => {
+                    state.set_toast(ToastTone::Error, format!("Auto-merge failed: {error}"));
+                }
+            }
+        }
+        Ok(None) | Err(_) => {
+            state.set_toast(
+                ToastTone::Warning,
+                "Conflicts detected. Resolve manually or use Undo last update.",
+            );
+        }
+    }
+}
+
+pub fn open_share_form(ctx: &egui::Context, collection_idx: usize, state: &mut WorkspaceState) {
+    if let Some(entry) = state.collections.get_mut(collection_idx) {
+        let _ = crate::views::team_convert::sync_team_collection(entry);
+    }
     let Some(entry) = state.collections.get(collection_idx) else {
         return;
     };
@@ -422,13 +495,13 @@ fn render_share_form(ctx: &egui::Context, palette: Palette, state: &mut Workspac
     }
 
     if is_share_requested {
-        submit_share(&mut form, state);
+        submit_share(ctx, &mut form, state);
     }
 
     ctx.data_mut(|data| data.insert_temp(share_form_id(), form));
 }
 
-fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
+fn submit_share(ctx: &egui::Context, form: &mut ShareFormState, state: &mut WorkspaceState) {
     let path = match state.collections.get(form.collection_idx) {
         Some(entry) => team_path(entry).map(Path::to_path_buf),
         None => None,
@@ -496,7 +569,7 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
             form.error = Some(String::from("Team permissions are unavailable"));
             return;
         };
-        submit_proposal(form, state, &runner, &path, &paths, &permissions);
+        submit_proposal(ctx, form, state, &runner, &path, &paths, &permissions);
         return;
     }
 
@@ -505,12 +578,14 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
             form.open = false;
             form.error = None;
             state.set_toast(ToastTone::Success, "Shared pending changes");
+            crate::views::team_perms::invalidate_cache(&path);
             refresh_status(&path);
         }
         Ok(report) if report.pushed => {
             form.open = false;
             form.error = None;
             state.set_toast(ToastTone::Success, "Shared changes");
+            crate::views::team_perms::invalidate_cache(&path);
             refresh_status(&path);
         }
         Ok(_) => {
@@ -525,6 +600,7 @@ fn submit_share(form: &mut ShareFormState, state: &mut WorkspaceState) {
 }
 
 fn submit_proposal(
+    ctx: &egui::Context,
     form: &mut ShareFormState,
     state: &mut WorkspaceState,
     runner: &GitRunner,
@@ -532,6 +608,11 @@ fn submit_proposal(
     paths: &[String],
     permissions: &EntryPermissions,
 ) {
+    let base = read_status(runner)
+        .ok()
+        .map(|status| status.branch)
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or_else(|| String::from("main"));
     let role = permissions.checker.role_for(&permissions.user);
     let date = utc_date_now();
     let report = match propose_changes(
@@ -559,7 +640,7 @@ fn submit_proposal(
     let pull_request = create_pull_request(
         runner,
         &report.branch,
-        "main",
+        &base,
         "Team collection changes",
         &form.message,
     );
@@ -580,14 +661,23 @@ fn submit_proposal(
 
     match pull_request {
         Ok(PullRequestOutcome::Created(url)) => {
+            ctx.copy_text(url.clone());
             form.open = false;
             form.error = None;
-            state.set_toast(ToastTone::Success, format!("Pull request created: {url}"));
+            state.set_toast(
+                ToastTone::Success,
+                format!("Pull request created (URL copied): {url}"),
+            );
         }
         Ok(PullRequestOutcome::CompareUrl(url)) => {
+            ctx.copy_text(url.clone());
+            ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
             form.open = false;
             form.error = None;
-            state.set_toast(ToastTone::Success, format!("Open pull request: {url}"));
+            state.set_toast(
+                ToastTone::Success,
+                format!("Opened pull request URL (also copied): {url}"),
+            );
         }
         Ok(PullRequestOutcome::Unavailable(reason)) => {
             form.open = false;
@@ -602,6 +692,7 @@ fn submit_proposal(
         }
     }
 
+    crate::views::team_perms::invalidate_cache(repository);
     refresh_status(repository);
 }
 
@@ -698,6 +789,7 @@ fn submit_undo(form: &mut UndoFormState, state: &mut WorkspaceState) {
         Err(error) => state.set_toast(ToastTone::Error, guidance(&error)),
     }
 
+    crate::views::team_perms::invalidate_cache(&path);
     refresh_status(&path);
 }
 

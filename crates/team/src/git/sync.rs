@@ -1,6 +1,8 @@
 use crate::git::runner::{GitError, GitErrorKind, GitRunner};
-use crate::git::status::read_status;
-use std::path::{Component, Path};
+use crate::git::status::{read_status, FileState};
+use crate::layout::read_collection;
+use crate::merge::{merge_collections, ThreeWayMerge};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BACKUP_TAG_PREFIX: &str = "cotton-backup-";
@@ -15,6 +17,7 @@ pub struct PullReport {
     pub changed_files: usize,
     pub up_to_date: bool,
     pub conflicts: bool,
+    pub upstream_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,10 @@ pub fn fetch(runner: &GitRunner) -> Result<(), GitError> {
 }
 
 pub fn pull_updates(runner: &GitRunner) -> Result<PullReport, GitError> {
+    let upstream_ref = runner
+        .run_checked(&["rev-parse", "--symbolic-full-name", "@{upstream}"])
+        .ok()
+        .filter(|value| !value.is_empty());
     let head = runner.run(&["rev-parse", "HEAD"])?;
     let backup_tag = if head.code == Some(0) {
         Some(create_backup_tag(runner)?)
@@ -55,11 +62,24 @@ pub fn pull_updates(runner: &GitRunner) -> Result<PullReport, GitError> {
                 Some(tag) => count_changed_files(runner, tag)?,
                 None => 0,
             };
+            if changed_files == 0 {
+                if let Some(tag) = backup_tag.as_deref() {
+                    let _ = runner.run(&["tag", "-d", tag]);
+                }
+                return Ok(PullReport {
+                    backup_tag: None,
+                    changed_files: 0,
+                    up_to_date: true,
+                    conflicts: false,
+                    upstream_ref,
+                });
+            }
             Ok(PullReport {
                 backup_tag,
                 changed_files,
-                up_to_date: changed_files == 0,
+                up_to_date: false,
                 conflicts: false,
+                upstream_ref,
             })
         }
         Err(error) if error.kind == GitErrorKind::Conflict => Ok(PullReport {
@@ -67,6 +87,7 @@ pub fn pull_updates(runner: &GitRunner) -> Result<PullReport, GitError> {
             changed_files: 0,
             up_to_date: false,
             conflicts: true,
+            upstream_ref,
         }),
         Err(error) => Err(error),
     }
@@ -80,11 +101,87 @@ pub fn auto_pull_if_clean(runner: &GitRunner) -> Result<Option<PullReport>, GitE
     pull_updates(runner).map(Some)
 }
 
+pub fn is_rebase_in_progress(runner: &GitRunner) -> bool {
+    git_path(runner, "rebase-merge").exists() || git_path(runner, "rebase-apply").exists()
+}
+
+pub fn is_merge_or_rebase_in_progress(runner: &GitRunner) -> bool {
+    is_rebase_in_progress(runner) || git_path(runner, "MERGE_HEAD").exists()
+}
+
+pub fn prepare_conflict_merge(
+    runner: &GitRunner,
+    backup_tag: &str,
+    upstream_ref: &str,
+) -> Result<Option<ThreeWayMerge>, GitError> {
+    let ours_oid = runner.run_checked(&["rev-parse", backup_tag])?;
+    let theirs_oid = runner.run_checked(&["rev-parse", upstream_ref])?;
+    let base_oid = runner.run_checked(&["merge-base", &ours_oid, &theirs_oid])?;
+
+    if ours_oid == base_oid || theirs_oid == base_oid {
+        return Ok(None);
+    }
+
+    let base_worktree = TempWorktree::create(runner, "base", &base_oid)?;
+    let ours_worktree = TempWorktree::create(runner, "ours", &ours_oid)?;
+    let theirs_worktree = TempWorktree::create(runner, "theirs", &theirs_oid)?;
+
+    let base = read_collection(base_worktree.path())
+        .map_err(|error| other_error(error.to_string()))?;
+    let ours = read_collection(ours_worktree.path())
+        .map_err(|error| other_error(error.to_string()))?;
+    let theirs = read_collection(theirs_worktree.path())
+        .map_err(|error| other_error(error.to_string()))?;
+
+    Ok(Some(merge_collections(&base, &ours, &theirs)))
+}
+
+pub fn complete_conflict_resolution(runner: &GitRunner) -> Result<bool, GitError> {
+    if !is_rebase_in_progress(runner) {
+        return Ok(false);
+    }
+
+    runner.run_checked(&["add", "--update"])?;
+    let status = read_status(runner)?;
+    let extra_paths: Vec<String> = status
+        .files
+        .into_iter()
+        .filter(|file| {
+            matches!(file.state, FileState::New | FileState::Conflict)
+                && file.path != ".cottonapi"
+                && !file.path.starts_with(".cottonapi/")
+        })
+        .map(|file| file.path)
+        .collect();
+    if !extra_paths.is_empty() {
+        let validated = validate_paths(&extra_paths)?;
+        let mut add_args: Vec<&str> = Vec::with_capacity(validated.len() + 2);
+        add_args.push("add");
+        add_args.push("--");
+        add_args.extend(validated.iter().map(String::as_str));
+        runner.run_checked(&add_args)?;
+    }
+
+    if has_staged_changes(runner)? {
+        runner.run_checked_with_env(
+            &["rebase", "--continue"],
+            &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
+        )?;
+    } else {
+        runner.run_checked(&["rebase", "--skip"])?;
+    }
+
+    Ok(true)
+}
+
 pub fn undo_last_update(
     runner: &GitRunner,
     _confirmation: UndoConfirmation,
 ) -> Result<UndoReport, GitError> {
     let backup_tag = latest_backup_tag(runner)?.ok_or_else(|| other_error("no backup tag"))?;
+    if is_rebase_in_progress(runner) {
+        let _ = runner.run(&["rebase", "--abort"]);
+    }
     runner.run_checked(&["reset", "--hard", &backup_tag])?;
     let head = runner.run_checked(&["rev-parse", "HEAD"])?;
 
@@ -135,9 +232,70 @@ pub fn share_changes(
 }
 
 pub fn latest_backup_tag(runner: &GitRunner) -> Result<Option<String>, GitError> {
-    let listing = runner.run_checked(&["tag", "--list", "cotton-backup-*", "--sort=-refname"])?;
+    let listing = runner.run_checked(&["tag", "--list", "cotton-backup-*"])?;
 
-    Ok(listing.lines().next().map(String::from))
+    Ok(listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .max_by(|left, right| {
+            parse_backup_tag(left)
+                .cmp(&parse_backup_tag(right))
+                .then_with(|| left.cmp(right))
+        })
+        .map(String::from))
+}
+
+fn parse_backup_tag(tag: &str) -> Option<(u128, usize)> {
+    let rest = tag.strip_prefix(BACKUP_TAG_PREFIX)?;
+    match rest.split_once('-') {
+        Some((millis, attempt)) => Some((millis.parse().ok()?, attempt.parse().ok()?)),
+        None => Some((rest.parse().ok()?, 1)),
+    }
+}
+
+fn git_path(runner: &GitRunner, name: &str) -> PathBuf {
+    let raw = runner
+        .run_checked(&["rev-parse", "--git-path", name])
+        .unwrap_or_else(|_| format!(".git/{name}"));
+    let path = PathBuf::from(raw.trim());
+    if path.is_absolute() {
+        path
+    } else {
+        runner.repository().join(path)
+    }
+}
+
+struct TempWorktree<'a> {
+    runner: &'a GitRunner,
+    path: PathBuf,
+}
+
+impl<'a> TempWorktree<'a> {
+    fn create(runner: &'a GitRunner, label: &str, oid: &str) -> Result<Self, GitError> {
+        let path = std::env::temp_dir().join(format!(
+            "cottonapi-wt-{label}-{}",
+            crate::new_id()
+        ));
+        let path_str = path.to_string_lossy().into_owned();
+        let guard = Self { runner, path };
+        runner.run_checked(&["worktree", "add", "--detach", &path_str, oid])?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorktree<'_> {
+    fn drop(&mut self) {
+        let path_str = self.path.to_string_lossy().into_owned();
+        let _ = self
+            .runner
+            .run(&["worktree", "remove", "--force", &path_str]);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 pub fn is_offline_error(error: &GitError) -> bool {
@@ -461,8 +619,36 @@ mod tests {
 
         assert!(report.up_to_date);
         assert_eq!(report.changed_files, 0);
-        assert!(report.backup_tag.is_some());
+        assert!(report.backup_tag.is_none());
         assert!(!report.conflicts);
+    }
+
+    #[test]
+    fn pull_when_up_to_date_preserves_previous_backup_tag_for_undo() {
+        let fixture = SyncFixture::new("preserve-backup-tag");
+        let initial_head = fixture
+            .second()
+            .runner()
+            .run_checked(&["rev-parse", "HEAD"])
+            .unwrap();
+
+        commit_and_push(fixture.first(), "first.req.json", "{}\n", "first update");
+        let first_pull = pull_updates(fixture.second().runner()).unwrap();
+        let first_tag = first_pull.backup_tag.clone().unwrap();
+
+        let second_pull = pull_updates(fixture.second().runner()).unwrap();
+        assert!(second_pull.up_to_date);
+        assert!(second_pull.backup_tag.is_none());
+        assert_eq!(
+            latest_backup_tag(fixture.second().runner()).unwrap().as_deref(),
+            Some(first_tag.as_str())
+        );
+
+        let undo =
+            undo_last_update(fixture.second().runner(), UndoConfirmation::UserConfirmed).unwrap();
+        assert_eq!(undo.backup_tag, first_tag);
+        assert_eq!(undo.head, initial_head);
+        assert!(!fixture.second().path().join("first.req.json").exists());
     }
 
     #[test]
@@ -737,5 +923,155 @@ mod tests {
         assert!(share_changes(runner, "unsafe", &[String::from("/etc/passwd")]).is_err());
         assert!(share_changes(runner, "unsafe", &[String::from("../escape.req.json")]).is_err());
         assert!(share_changes(runner, "unsafe", &[String::from("--force")]).is_err());
+    }
+
+    #[test]
+    fn undo_aborts_in_progress_rebase_before_reset() {
+        let fixture = SyncFixture::new("undo-conflict");
+        fixture.first().write("shared.txt", "remote\n");
+        fixture.first().commit_all("remote edit");
+        fixture
+            .first()
+            .runner()
+            .run_checked(&["push", "origin", "main"])
+            .unwrap();
+
+        fixture.second().write("shared.txt", "local\n");
+        let local_head = fixture.second().commit_all("local edit");
+
+        let report = pull_updates(fixture.second().runner()).unwrap();
+        assert!(report.conflicts);
+        assert!(super::is_rebase_in_progress(fixture.second().runner()));
+
+        let undo =
+            undo_last_update(fixture.second().runner(), UndoConfirmation::UserConfirmed).unwrap();
+        assert_eq!(undo.head, local_head);
+        assert!(!super::is_rebase_in_progress(fixture.second().runner()));
+        assert_eq!(fixture.second().read("shared.txt"), "local\n");
+    }
+
+    #[test]
+    fn conflict_pull_prepares_merge_and_completes_rebase() {
+        use crate::layout::{read_collection, write_collection, write_collection_over};
+        use crate::merge::{resolve_conflicts, ConflictResolution};
+        use cottonapi_core::{Collection, Item, Method, Request};
+
+        let remote = TempDirectory::new("conflict-merge-remote");
+        git(remote.path(), &["init", "--bare", "-b", "main"]);
+        let remote_url = remote.path().to_string_lossy().into_owned();
+
+        let first = Repository::new("conflict-merge-first");
+        let mut base = Collection::new("TeamAPI");
+        let mut req = Request::new("Ping", Method::new("GET"), "https://api.example.test/base");
+        req.id = Some(String::from("req-ping-1"));
+        base.root.items.push(Item::Request(Box::new(req)));
+        write_collection(&mut base, first.path()).unwrap();
+        first.init();
+        first.commit_all("base layout");
+        first
+            .runner()
+            .run_checked(&["remote", "add", "origin", &remote_url])
+            .unwrap();
+        first
+            .runner()
+            .run_checked(&["push", "-u", "origin", "main"])
+            .unwrap();
+
+        let second = Repository::new("conflict-merge-second");
+        let second_path = second.path().to_string_lossy().into_owned();
+        git(first.path(), &["clone", &remote_url, &second_path]);
+        second.configure_user();
+
+        let mut theirs = read_collection(first.path()).unwrap();
+        let Item::Request(their_req) = &mut theirs.root.items[0] else {
+            panic!("expected request");
+        };
+        their_req.url = String::from("https://api.example.test/theirs");
+        write_collection_over(&mut theirs, first.path()).unwrap();
+        first.commit_all("their update");
+        first
+            .runner()
+            .run_checked(&["push", "origin", "main"])
+            .unwrap();
+
+        let mut ours = read_collection(second.path()).unwrap();
+        let Item::Request(our_req) = &mut ours.root.items[0] else {
+            panic!("expected request");
+        };
+        our_req.url = String::from("https://api.example.test/ours");
+        write_collection_over(&mut ours, second.path()).unwrap();
+        second.commit_all("our update");
+
+        let pull_report = pull_updates(second.runner()).unwrap();
+        assert!(pull_report.conflicts);
+        let backup_tag = pull_report.backup_tag.as_deref().unwrap();
+        let upstream = pull_report.upstream_ref.as_deref().unwrap();
+
+        let merge = super::prepare_conflict_merge(second.runner(), backup_tag, upstream)
+            .unwrap()
+            .expect("expected conflict merge");
+        assert_eq!(merge.conflicts.len(), 1);
+        assert_eq!(merge.conflicts[0].field, "url");
+
+        let mut resolved = resolve_conflicts(
+            &merge,
+            &[ConflictResolution::Custom(String::from(
+                "\"https://api.example.test/merged\"",
+            ))],
+        )
+        .unwrap();
+        write_collection_over(&mut resolved, second.path()).unwrap();
+        assert!(super::complete_conflict_resolution(second.runner()).unwrap());
+        assert!(!super::is_rebase_in_progress(second.runner()));
+
+        let final_col = read_collection(second.path()).unwrap();
+        let Item::Request(final_req) = &final_col.root.items[0] else {
+            panic!("expected request");
+        };
+        assert_eq!(final_req.url, "https://api.example.test/merged");
+
+        let share = share_changes(second.runner(), "ignored", &[]).unwrap();
+        assert!(share.pushed);
+
+        let third = Repository::new("conflict-merge-third");
+        let third_path = third.path().to_string_lossy().into_owned();
+        git(first.path(), &["clone", &remote_url, &third_path]);
+        third.configure_user();
+
+        pull_updates(first.runner()).unwrap();
+        let mut third_theirs = read_collection(first.path()).unwrap();
+        let Item::Request(t_req) = &mut third_theirs.root.items[0] else {
+            panic!("expected request");
+        };
+        t_req.url = String::from("https://api.example.test/theirs-2");
+        write_collection_over(&mut third_theirs, first.path()).unwrap();
+        first.commit_all("their second update");
+        first
+            .runner()
+            .run_checked(&["push", "origin", "main"])
+            .unwrap();
+
+        let mut third_ours = read_collection(third.path()).unwrap();
+        let Item::Request(o_req) = &mut third_ours.root.items[0] else {
+            panic!("expected request");
+        };
+        o_req.url = String::from("https://api.example.test/ours-2");
+        write_collection_over(&mut third_ours, third.path()).unwrap();
+        third.commit_all("third local update");
+
+        let third_pull = pull_updates(third.runner()).unwrap();
+        assert!(third_pull.conflicts);
+        let third_merge = super::prepare_conflict_merge(
+            third.runner(),
+            third_pull.backup_tag.as_deref().unwrap(),
+            third_pull.upstream_ref.as_deref().unwrap(),
+        )
+        .unwrap()
+        .expect("expected conflict merge");
+        let mut resolved_theirs =
+            resolve_conflicts(&third_merge, &[ConflictResolution::Theirs]).unwrap();
+        write_collection_over(&mut resolved_theirs, third.path()).unwrap();
+        assert!(super::complete_conflict_resolution(third.runner()).unwrap());
+        assert!(!super::is_rebase_in_progress(third.runner()));
     }
 }

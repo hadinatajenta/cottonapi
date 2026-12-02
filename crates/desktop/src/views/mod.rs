@@ -13,7 +13,20 @@ pub mod team_secrets;
 
 use std::path::PathBuf;
 
+use eframe::egui;
+
 use crate::state::ImportTab;
+
+pub fn take_pasted_curl(events: &mut Vec<egui::Event>) -> Option<String> {
+    let idx = events.iter().position(|event| match event {
+        egui::Event::Paste(raw) => cottonapi_import::looks_like_curl(raw),
+        _ => false,
+    })?;
+    match events.remove(idx) {
+        egui::Event::Paste(raw) => Some(raw),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
@@ -26,6 +39,7 @@ pub enum UiAction {
     OpenImportModal(ImportTab),
     ImportPath(PathBuf),
     ImportCurl(String),
+    ApplyCurlToActiveTab(String),
     ScanRepo(PathBuf),
     ExportCollectionHar(usize),
     ExportCollectionJson(usize),

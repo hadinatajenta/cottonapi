@@ -32,6 +32,23 @@ pub struct VariableEdit {
     pub suggestions: Vec<Suggestion>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariableToken<'a> {
+    pub name: &'a str,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoveredVariableValue {
+    Resolved { value: String, secret: bool },
+    Builtin { description: String },
+    Disabled,
+    Undefined,
+}
+
 const STANDARD_HEADERS: &[(&str, &str)] = &[
     ("Accept", "Response media type"),
     ("Accept-Charset", "Preferred charsets"),
@@ -161,6 +178,30 @@ pub fn auto_close_braces(text: &mut String, cursor: usize) -> Option<usize> {
     Some(cursor)
 }
 
+pub fn handle_brace_edit(prev_text: &str, text: &mut String, cursor: usize) -> Option<usize> {
+    let cursor = clamp_cursor(text, cursor);
+    if text.len() == prev_text.len() + 1
+        && cursor >= 2
+        && text[..cursor].ends_with("{{")
+        && !text[cursor..].starts_with("}}")
+        && prev_text == format!("{}{}", &text[..cursor - 1], &text[cursor..])
+    {
+        return auto_close_braces(text, cursor);
+    }
+
+    if prev_text.len() == text.len() + 1
+        && cursor >= 1
+        && text[..cursor].ends_with('{')
+        && text[cursor..].starts_with("}}")
+        && prev_text == format!("{}{{{}", &text[..cursor], &text[cursor..])
+    {
+        text.replace_range((cursor - 1)..(cursor + 2), "");
+        return Some(cursor - 1);
+    }
+
+    None
+}
+
 #[allow(dead_code)]
 pub fn undefined_variables(text: &str, active_vars: &[Variable]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -188,6 +229,262 @@ pub fn undefined_variables(text: &str, active_vars: &[Variable]) -> Vec<String> 
     }
     names.sort();
     names
+}
+
+pub fn variable_tokens(text: &str) -> Vec<VariableToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut search_from = 0usize;
+    let mut char_offset = 0usize;
+
+    while let Some(open_rel) = text[search_from..].find("{{") {
+        let open = search_from + open_rel;
+        char_offset += text[search_from..open].chars().count();
+        let name_start = open + 2;
+        let Some(close_rel) = text[name_start..].find("}}") else {
+            break;
+        };
+        let close = name_start + close_rel;
+        if let Some(nested_rel) = text[name_start..close].find("{{") {
+            let next_open = name_start + nested_rel;
+            char_offset += text[open..next_open].chars().count();
+            search_from = next_open;
+            continue;
+        }
+        let end_byte = close + 2;
+        let token_chars = text[open..end_byte].chars().count();
+        let name = text[name_start..close].trim();
+        if !name.is_empty() {
+            tokens.push(VariableToken {
+                name,
+                start_byte: open,
+                end_byte,
+                start_char: char_offset,
+                end_char: char_offset + token_chars,
+            });
+        }
+        char_offset += token_chars;
+        search_from = end_byte;
+    }
+
+    tokens
+}
+
+pub fn resolve_hovered_variable(name: &str, active_vars: &[Variable]) -> HoveredVariableValue {
+    if let Some(var) = active_vars
+        .iter()
+        .rev()
+        .find(|var| var.enabled && var.name == name)
+    {
+        let value = if var.secret {
+            String::from("••••••")
+        } else {
+            var.value.clone()
+        };
+        return HoveredVariableValue::Resolved {
+            value,
+            secret: var.secret,
+        };
+    }
+
+    if active_vars.iter().any(|var| var.name == name) {
+        return HoveredVariableValue::Disabled;
+    }
+
+    if let Some((_, description)) = BUILTIN_VARS.iter().find(|(builtin, _)| *builtin == name) {
+        return HoveredVariableValue::Builtin {
+            description: (*description).to_string(),
+        };
+    }
+
+    HoveredVariableValue::Undefined
+}
+
+pub fn maybe_var_hover_tooltip(
+    ui: &Ui,
+    palette: Palette,
+    output: &egui::text_edit::TextEditOutput,
+    text: &str,
+    active_vars: &[Variable],
+) {
+    if !output.response.hovered() || !text.contains("{{") {
+        return;
+    }
+    let ctx = ui.ctx();
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    if active_popup_id(ctx) == Some(output.response.id) {
+        return;
+    }
+    let Some(pointer_pos) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let Some((token, token_rect)) = hovered_variable_token(output, text, pointer_pos) else {
+        return;
+    };
+
+    let resolved = resolve_hovered_variable(token.name, active_vars);
+    let screen = ctx.screen_rect();
+    let max_w = 360.0_f32.min((screen.width() - 16.0).max(160.0));
+    let space_below = screen.bottom() - token_rect.bottom();
+    let pos_y = if space_below >= 68.0 {
+        token_rect.bottom() + 4.0
+    } else {
+        (token_rect.top() - 62.0).max(screen.top() + 8.0)
+    };
+    let pos_x = token_rect.left().clamp(
+        screen.left() + 8.0,
+        (screen.right() - max_w - 8.0).max(screen.left() + 8.0),
+    );
+    let is_dark = palette.bg_card.r() < 128;
+
+    egui::Area::new(output.response.id.with("var_hover"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(egui::pos2(pos_x, pos_y))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                .shadow(Shadow {
+                    offset: [0, 6],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if is_dark { 140 } else { 36 }),
+                })
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    let (name_color, tag_text, tag_color) = match &resolved {
+                        HoveredVariableValue::Resolved { secret: true, .. } => {
+                            (palette.violet, "Secret", palette.text_muted)
+                        }
+                        HoveredVariableValue::Resolved { secret: false, .. } => {
+                            (palette.violet, "Variable", palette.text_muted)
+                        }
+                        HoveredVariableValue::Builtin { .. } => {
+                            (palette.violet, "Built-in", palette.info)
+                        }
+                        HoveredVariableValue::Disabled => {
+                            (palette.warning, "Disabled", palette.warning)
+                        }
+                        HoveredVariableValue::Undefined => {
+                            (palette.warning, "Unresolved", palette.warning)
+                        }
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{{{{{}}}}}", token.name))
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .strong()
+                                .color(name_color),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(tag_text).size(10.5).color(tag_color));
+                    });
+                    ui.add_space(3.0);
+
+                    match &resolved {
+                        HoveredVariableValue::Resolved { secret: true, .. } => {
+                            ui.label(
+                                RichText::new("•••••• (secret)")
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        HoveredVariableValue::Resolved {
+                            value,
+                            secret: false,
+                        } => {
+                            if value.is_empty() {
+                                ui.label(
+                                    RichText::new("(empty)")
+                                        .size(11.5)
+                                        .italics()
+                                        .color(palette.text_muted),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(truncate_detail(value, 240))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(palette.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        HoveredVariableValue::Builtin { description } => {
+                            ui.label(
+                                RichText::new(description)
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        HoveredVariableValue::Disabled => {
+                            ui.label(
+                                RichText::new("Variable is disabled in current scope")
+                                    .size(11.5)
+                                    .color(palette.warning),
+                            );
+                        }
+                        HoveredVariableValue::Undefined => {
+                            ui.label(
+                                RichText::new(
+                                    "Variable not defined in active environment or collection",
+                                )
+                                .size(11.5)
+                                .color(palette.warning),
+                            );
+                        }
+                    }
+                });
+        });
+}
+
+fn hovered_variable_token<'a>(
+    output: &egui::text_edit::TextEditOutput,
+    text: &'a str,
+    pointer_pos: egui::Pos2,
+) -> Option<(VariableToken<'a>, Rect)> {
+    let galley_offset = output.galley_pos.to_vec2();
+    for token in variable_tokens(text) {
+        let start_rect = output
+            .galley
+            .pos_from_ccursor(CCursor::new(token.start_char));
+        let end_rect = output
+            .galley
+            .pos_from_ccursor(CCursor::new(token.end_char));
+        if (start_rect.min.y - end_rect.min.y).abs() < 1.0 {
+            let token_rect = Rect::from_min_max(start_rect.min, end_rect.max)
+                .translate(galley_offset)
+                .expand2(egui::vec2(1.0, 2.0))
+                .intersect(output.text_clip_rect);
+            if token_rect.is_positive() && token_rect.contains(pointer_pos) {
+                return Some((token, token_rect));
+            }
+        } else if output.text_clip_rect.contains(pointer_pos) {
+            let min_y = start_rect.min.y + galley_offset.y;
+            let max_y = end_rect.max.y + galley_offset.y;
+            if pointer_pos.y >= min_y && pointer_pos.y <= max_y {
+                let hovered_char = output
+                    .galley
+                    .cursor_from_pos(pointer_pos - output.galley_pos)
+                    .ccursor
+                    .index;
+                if hovered_char >= token.start_char && hovered_char <= token.end_char {
+                    let anchor = Rect::from_center_size(
+                        pointer_pos,
+                        egui::vec2(16.0, start_rect.height().max(16.0)),
+                    );
+                    return Some((token, anchor));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn clamp_cursor(text: &str, cursor: usize) -> usize {
@@ -284,8 +581,18 @@ fn variable_candidates(query: &str, active_vars: &[Variable]) -> Vec<Suggestion>
         );
     }
 
-    prefix_matches.sort_by(|left, right| left.0.cmp(&right.0));
-    substring_matches.sort_by(|left, right| left.0.cmp(&right.0));
+    prefix_matches.sort_by(|left, right| {
+        left.0
+            .starts_with('$')
+            .cmp(&right.0.starts_with('$'))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    substring_matches.sort_by(|left, right| {
+        left.0
+            .starts_with('$')
+            .cmp(&right.0.starts_with('$'))
+            .then_with(|| left.0.cmp(&right.0))
+    });
     prefix_matches
         .into_iter()
         .chain(substring_matches)
@@ -387,7 +694,100 @@ struct PopupState {
     selected: usize,
 }
 
-const ACTIVE_POPUP_KEY: &str = "cottonapi_active_autocomplete_id";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPopupKey {
+    Accept,
+    Dismiss,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AutocompleteFrameState {
+    active_id: Option<egui::Id>,
+    drawn_id: Option<egui::Id>,
+    pending_key: Option<(egui::Id, PendingPopupKey)>,
+    consumed_enter_id: Option<egui::Id>,
+}
+
+const FRAME_STATE_KEY: &str = "cottonapi_autocomplete_frame_state";
+
+fn frame_state(ctx: &egui::Context) -> AutocompleteFrameState {
+    ctx.data(|d| d.get_temp(egui::Id::new(FRAME_STATE_KEY)))
+        .unwrap_or_default()
+}
+
+fn update_frame_state<R>(
+    ctx: &egui::Context,
+    f: impl FnOnce(&mut AutocompleteFrameState) -> R,
+) -> R {
+    let key = egui::Id::new(FRAME_STATE_KEY);
+    ctx.data_mut(|d| {
+        let mut state: AutocompleteFrameState = d.get_temp(key).unwrap_or_default();
+        let result = f(&mut state);
+        d.insert_temp(key, state);
+        result
+    })
+}
+
+fn active_popup_id(ctx: &egui::Context) -> Option<egui::Id> {
+    frame_state(ctx).active_id
+}
+
+pub fn is_popup_active_for(ctx: &egui::Context, text_edit_id: egui::Id) -> bool {
+    let state = frame_state(ctx);
+    state.active_id == Some(text_edit_id) || state.drawn_id == Some(text_edit_id)
+}
+
+pub fn consumed_enter_for(ctx: &egui::Context, text_edit_id: egui::Id) -> bool {
+    frame_state(ctx).consumed_enter_id == Some(text_edit_id)
+}
+
+pub fn begin_frame(ctx: &egui::Context) {
+    let (prev_drawn, active_id) = update_frame_state(ctx, |state| {
+        let drawn = state.drawn_id.take();
+        state.pending_key = None;
+        state.consumed_enter_id = None;
+        (drawn, state.active_id)
+    });
+
+    let (Some(drawn_id), Some(active_id)) = (prev_drawn, active_id) else {
+        return;
+    };
+    if drawn_id != active_id || ctx.memory(|m| m.focused() != Some(active_id)) {
+        return;
+    }
+
+    let mut consumed_enter = false;
+    let pending = ctx.input_mut(|i| {
+        if i.modifiers.any() {
+            return None;
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+            Some(PendingPopupKey::Accept)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            consumed_enter = true;
+            Some(PendingPopupKey::Accept)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+            Some(PendingPopupKey::Dismiss)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            Some(PendingPopupKey::Down)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            Some(PendingPopupKey::Up)
+        } else {
+            None
+        }
+    });
+
+    if let Some(key) = pending {
+        update_frame_state(ctx, |state| {
+            state.pending_key = Some((active_id, key));
+            if consumed_enter {
+                state.consumed_enter_id = Some(active_id);
+            }
+        });
+    }
+}
 
 pub fn maybe_var_autocomplete(
     ui: &mut Ui,
@@ -398,13 +798,19 @@ pub fn maybe_var_autocomplete(
     text: &mut String,
     active_vars: &[Variable],
 ) -> bool {
-    let cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
+    let prev_key = text_edit_id.with("ac_prev_text");
+    let prev_text: Option<String> = ui.ctx().data(|d| d.get_temp(prev_key));
+    let mut cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
     let is_manual =
         ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Space));
+    let mut auto_edited = false;
     if !is_manual && has_focus {
-        if let Some(new_cursor) = auto_close_braces(text, cursor) {
-            store_cursor(ui.ctx(), text_edit_id, text, new_cursor);
-            return true;
+        if let Some(prev) = prev_text.as_deref() {
+            if let Some(new_cursor) = handle_brace_edit(prev, text, cursor) {
+                store_cursor(ui.ctx(), text_edit_id, text, new_cursor);
+                cursor = new_cursor;
+                auto_edited = true;
+            }
         }
     }
     let edit = if is_manual {
@@ -413,9 +819,15 @@ pub fn maybe_var_autocomplete(
         variable_suggestions(text, cursor, active_vars)
     };
     let Some(edit) = edit else {
-        return false;
+        update_frame_state(ui.ctx(), |state| {
+            if state.active_id == Some(text_edit_id) {
+                state.active_id = None;
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(prev_key, text.clone()));
+        return auto_edited;
     };
-    show_autocomplete_popup(
+    let accepted = show_autocomplete_popup(
         ui,
         palette,
         text_edit_id,
@@ -424,7 +836,9 @@ pub fn maybe_var_autocomplete(
         &edit.suggestions,
         text,
         Some((edit.start, edit.end)),
-    )
+    );
+    ui.ctx().data_mut(|d| d.insert_temp(prev_key, text.clone()));
+    accepted || auto_edited
 }
 
 pub fn maybe_header_name_autocomplete(
@@ -459,9 +873,28 @@ pub fn maybe_header_value_autocomplete(
     text: &mut String,
     active_vars: &[Variable],
 ) -> bool {
-    let cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
-    if let Some(edit) = variable_suggestions(text, cursor, active_vars) {
-        return show_autocomplete_popup(
+    let prev_key = text_edit_id.with("ac_prev_text");
+    let prev_text: Option<String> = ui.ctx().data(|d| d.get_temp(prev_key));
+    let mut cursor = cursor_byte_index(ui.ctx(), text_edit_id, text);
+    let is_manual =
+        ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Space));
+    let mut auto_edited = false;
+    if !is_manual && has_focus {
+        if let Some(prev) = prev_text.as_deref() {
+            if let Some(new_cursor) = handle_brace_edit(prev, text, cursor) {
+                store_cursor(ui.ctx(), text_edit_id, text, new_cursor);
+                cursor = new_cursor;
+                auto_edited = true;
+            }
+        }
+    }
+    let edit = if is_manual {
+        variable_suggestions_manual(text, cursor, active_vars)
+    } else {
+        variable_suggestions(text, cursor, active_vars)
+    };
+    if let Some(edit) = edit {
+        let accepted = show_autocomplete_popup(
             ui,
             palette,
             text_edit_id,
@@ -471,9 +904,11 @@ pub fn maybe_header_value_autocomplete(
             text,
             Some((edit.start, edit.end)),
         );
+        ui.ctx().data_mut(|d| d.insert_temp(prev_key, text.clone()));
+        return accepted || auto_edited;
     }
     let suggestions = header_value_suggestions(header_name, text, active_vars);
-    show_autocomplete_popup(
+    let accepted = show_autocomplete_popup(
         ui,
         palette,
         text_edit_id,
@@ -482,7 +917,9 @@ pub fn maybe_header_value_autocomplete(
         &suggestions,
         text,
         None,
-    )
+    );
+    ui.ctx().data_mut(|d| d.insert_temp(prev_key, text.clone()));
+    accepted || auto_edited
 }
 
 pub fn maybe_assertion_autocomplete(
@@ -518,18 +955,17 @@ pub fn show_autocomplete_popup(
     replace: Option<(usize, usize)>,
 ) -> bool {
     let ctx = ui.ctx().clone();
-    let active_key = egui::Id::new(ACTIVE_POPUP_KEY);
-    let current_active: Option<egui::Id> = ctx.data(|d| d.get_temp(active_key));
+    let current_active = active_popup_id(&ctx);
 
     if has_focus && !suggestions.is_empty() {
-        ctx.data_mut(|d| d.insert_temp(active_key, Some(text_edit_id)));
+        update_frame_state(&ctx, |state| state.active_id = Some(text_edit_id));
     } else if current_active != Some(text_edit_id) {
         return false;
     }
 
     if suggestions.is_empty() {
         if current_active == Some(text_edit_id) {
-            ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
+            update_frame_state(&ctx, |state| state.active_id = None);
         }
         return false;
     }
@@ -543,36 +979,87 @@ pub fn show_autocomplete_popup(
     let mut accept_idx: Option<usize> = None;
     let mut dismiss = false;
 
-    if has_focus {
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowDown) {
-                popup_state.selected = (popup_state.selected + 1) % suggestions.len();
-            } else if i.key_pressed(egui::Key::ArrowUp) {
-                popup_state.selected = if popup_state.selected == 0 {
-                    suggestions.len() - 1
-                } else {
-                    popup_state.selected - 1
-                };
+    let pending: Option<PendingPopupKey> = update_frame_state(&ctx, |state| {
+        if let Some((id, key)) = state.pending_key {
+            if id == text_edit_id {
+                state.pending_key = None;
+                return Some(key);
             }
-        });
-    }
+        }
+        None
+    });
 
-    let is_input_target = has_focus || ctx.memory(|memory| memory.focused().is_none());
-    let accept_pressed = is_input_target
-        && ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-        });
-    if accept_pressed {
-        accept_idx = Some(popup_state.selected);
-    } else if is_input_target
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        dismiss = true;
+    match pending {
+        Some(PendingPopupKey::Down) => {
+            popup_state.selected = (popup_state.selected + 1) % suggestions.len();
+        }
+        Some(PendingPopupKey::Up) => {
+            popup_state.selected = if popup_state.selected == 0 {
+                suggestions.len() - 1
+            } else {
+                popup_state.selected - 1
+            };
+        }
+        Some(PendingPopupKey::Accept) => {
+            accept_idx = Some(popup_state.selected);
+        }
+        Some(PendingPopupKey::Dismiss) => {
+            dismiss = true;
+        }
+        None => {
+            if has_focus {
+                ctx.input(|i| {
+                    if i.modifiers.any() {
+                        return;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        popup_state.selected = (popup_state.selected + 1) % suggestions.len();
+                    } else if i.key_pressed(egui::Key::ArrowUp) {
+                        popup_state.selected = if popup_state.selected == 0 {
+                            suggestions.len() - 1
+                        } else {
+                            popup_state.selected - 1
+                        };
+                    }
+                });
+            }
+
+            let is_input_target = has_focus || ctx.memory(|memory| memory.focused().is_none());
+            let mut consumed_enter = false;
+            let (accept_pressed, escape_pressed) = if is_input_target {
+                ctx.input_mut(|i| {
+                    if i.modifiers.any() {
+                        (false, false)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                        (true, false)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                        consumed_enter = true;
+                        (true, false)
+                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                        (false, true)
+                    } else {
+                        (false, false)
+                    }
+                })
+            } else {
+                (false, false)
+            };
+            if consumed_enter {
+                update_frame_state(&ctx, |state| {
+                    state.consumed_enter_id = Some(text_edit_id);
+                });
+            }
+            if accept_pressed {
+                accept_idx = Some(popup_state.selected);
+            } else if escape_pressed {
+                dismiss = true;
+            }
+        }
     }
 
     if dismiss {
-        ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
+        update_frame_state(&ctx, |state| state.active_id = None);
+        ctx.memory_mut(|m| m.request_focus(text_edit_id));
         return false;
     }
 
@@ -591,6 +1078,7 @@ pub fn show_autocomplete_popup(
         .min((screen.right() - popup_w - 8.0).max(screen.left() + 8.0));
 
     let is_dark = palette.bg_card.r() < 128;
+    let pointer_primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let area_resp = egui::Area::new(text_edit_id.with("ac_area"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(pos_x, pos_y))
@@ -620,6 +1108,7 @@ pub fn show_autocomplete_popup(
                                     egui::vec2(row_w, 24.0),
                                     Sense::click(),
                                 );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if ui.is_rect_visible(rect) {
                                     let bg = if is_sel {
                                         palette.accent_soft
@@ -635,47 +1124,13 @@ pub fn show_autocomplete_popup(
                                             bg,
                                         );
                                     }
+                                    paint_suggestion_row(ui, palette, rect, item, is_sel);
                                 }
-                                let inner = rect.shrink2(egui::vec2(8.0, 2.0));
-                                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        let kind_color = match item.kind {
-                                            SuggestionKind::Variable => palette.accent,
-                                            SuggestionKind::HeaderName => palette.info,
-                                            SuggestionKind::HeaderValue => palette.success,
-                                            SuggestionKind::Assertion => palette.violet,
-                                        };
-                                        ui.label(
-                                            RichText::new(&item.label)
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(if is_sel {
-                                                    palette.accent
-                                                } else {
-                                                    kind_color
-                                                }),
-                                        );
-                                        if !item.detail.is_empty() {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&item.detail)
-                                                                .size(11.0)
-                                                                .color(palette.text_muted),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                });
 
                                 if resp.hovered() {
                                     popup_state.selected = idx;
                                 }
-                                if resp.clicked() {
+                                if resp.clicked() || (resp.hovered() && pointer_primary_pressed) {
                                     accept_idx = Some(idx);
                                 }
                             }
@@ -683,12 +1138,12 @@ pub fn show_autocomplete_popup(
                 });
         });
 
-    if !has_focus && ctx.input(|i| i.pointer.any_pressed()) && !area_resp.response.hovered() {
+    if !has_focus && ctx.input(|i| i.pointer.any_pressed()) {
         let pointer_in = ctx
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|p| area_resp.response.rect.contains(p) || anchor_rect.contains(p));
         if !pointer_in {
-            ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
+            update_frame_state(&ctx, |state| state.active_id = None);
         }
     }
 
@@ -712,13 +1167,79 @@ pub fn show_autocomplete_popup(
                 }
             };
             store_cursor(&ctx, text_edit_id, text, cursor_byte);
-            ctx.data_mut(|d| d.insert_temp(active_key, Option::<egui::Id>::None));
+            update_frame_state(&ctx, |state| state.active_id = None);
+            ctx.memory_mut(|m| m.request_focus(text_edit_id));
             return true;
         }
     }
 
+    if has_focus {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                text_edit_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
+    update_frame_state(&ctx, |state| state.drawn_id = Some(text_edit_id));
     let _ = StrokeKind::Inside;
     false
+}
+
+fn paint_suggestion_row(
+    ui: &Ui,
+    palette: Palette,
+    rect: Rect,
+    item: &Suggestion,
+    is_sel: bool,
+) {
+    let inner = rect.shrink2(egui::vec2(8.0, 2.0));
+    let kind_color = match item.kind {
+        SuggestionKind::Variable => palette.accent,
+        SuggestionKind::HeaderName => palette.info,
+        SuggestionKind::HeaderValue => palette.success,
+        SuggestionKind::Assertion => palette.violet,
+    };
+    let label_color = if is_sel { palette.accent } else { kind_color };
+    let label_galley = ui.fonts(|fonts| {
+        fonts.layout_no_wrap(
+            item.label.clone(),
+            FontId::new(12.0, FontFamily::Monospace),
+            label_color,
+        )
+    });
+    let label_y = inner.center().y - label_galley.size().y * 0.5;
+    let label_right = inner.left() + label_galley.size().x;
+    let painter = ui.painter().with_clip_rect(inner);
+    painter.galley(egui::pos2(inner.left(), label_y), label_galley, label_color);
+
+    if !item.detail.is_empty() {
+        let avail_detail_w = inner.right() - label_right - 10.0;
+        if avail_detail_w > 18.0 {
+            let mut detail_job = egui::text::LayoutJob::single_section(
+                item.detail.clone(),
+                egui::TextFormat {
+                    font_id: FontId::new(11.0, FontFamily::Proportional),
+                    color: palette.text_muted,
+                    ..Default::default()
+                },
+            );
+            detail_job.wrap = egui::text::TextWrapping::truncate_at_width(avail_detail_w);
+            let detail_galley = ui.fonts(|fonts| fonts.layout_job(detail_job));
+            let detail_x = (inner.right() - detail_galley.size().x).max(label_right + 10.0);
+            let detail_y = inner.center().y - detail_galley.size().y * 0.5;
+            painter.galley(
+                egui::pos2(detail_x, detail_y),
+                detail_galley,
+                palette.text_muted,
+            );
+        }
+    }
 }
 
 fn truncate_detail(s: &str, max_chars: usize) -> String {
@@ -934,5 +1455,344 @@ mod tests {
     fn assertion_suggestions_filter_cleanly() {
         let res = assertion_expression_suggestions("res.st");
         assert!(res.iter().any(|s| s.insert == "res.status"));
+    }
+
+    #[test]
+    fn handle_brace_edit_auto_closes_only_on_typed_open_brace() {
+        let mut text = String::from("https://api/{{");
+        let new_cursor = handle_brace_edit("https://api/{", &mut text, "https://api/{{".len())
+            .expect("auto close typed open brace");
+
+        assert_eq!(text, "https://api/{{}}");
+        assert_eq!(new_cursor, "https://api/{{".len());
+    }
+
+    #[test]
+    fn handle_brace_edit_does_not_reinsert_when_closing_deleted_or_unchanged() {
+        let mut deleted_closing = String::from("https://api/{{");
+        let deleted_cursor = deleted_closing.len();
+        assert_eq!(
+            handle_brace_edit("https://api/{{}", &mut deleted_closing, deleted_cursor),
+            None
+        );
+        assert_eq!(deleted_closing, "https://api/{{");
+
+        let mut unchanged = String::from("https://api/{{");
+        let unchanged_cursor = unchanged.len();
+        assert_eq!(
+            handle_brace_edit("https://api/{{", &mut unchanged, unchanged_cursor),
+            None
+        );
+        assert_eq!(unchanged, "https://api/{{");
+    }
+
+    #[test]
+    fn handle_brace_edit_backspace_removes_empty_braces() {
+        let mut text = String::from("é{}}");
+        let cursor = "é{".len();
+        let new_cursor =
+            handle_brace_edit("é{{}}", &mut text, cursor).expect("remove empty braces");
+
+        assert_eq!(text, "é");
+        assert_eq!(new_cursor, "é".len());
+    }
+
+    #[test]
+    fn variable_tokens_finds_multiple_and_multibyte_spans() {
+        let text = "é{{arctic}}/api/{{version}}";
+        let tokens = variable_tokens(text);
+
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].name, "arctic");
+        assert_eq!(&text[tokens[0].start_byte..tokens[0].end_byte], "{{arctic}}");
+        assert_eq!(tokens[0].start_char, 1);
+        assert_eq!(tokens[0].end_char, 11);
+
+        assert_eq!(tokens[1].name, "version");
+        assert_eq!(
+            &text[tokens[1].start_byte..tokens[1].end_byte],
+            "{{version}}"
+        );
+        assert_eq!(tokens[1].start_char, 16);
+        assert_eq!(tokens[1].end_char, 27);
+    }
+
+    #[test]
+    fn resolve_hovered_variable_handles_resolved_secret_disabled_builtin_and_undefined() {
+        let mut secret = Variable::new("api_key", "super-secret");
+        secret.secret = true;
+        let mut disabled = Variable::new("off_var", "value");
+        disabled.enabled = false;
+        let vars = vec![
+            Variable::new("arctic", "http://localhost:9090"),
+            secret,
+            disabled,
+        ];
+
+        assert_eq!(
+            resolve_hovered_variable("arctic", &vars),
+            HoveredVariableValue::Resolved {
+                value: String::from("http://localhost:9090"),
+                secret: false,
+            }
+        );
+        assert_eq!(
+            resolve_hovered_variable("api_key", &vars),
+            HoveredVariableValue::Resolved {
+                value: String::from("••••••"),
+                secret: true,
+            }
+        );
+        assert_eq!(
+            resolve_hovered_variable("off_var", &vars),
+            HoveredVariableValue::Disabled
+        );
+        assert_eq!(
+            resolve_hovered_variable("$timestamp", &vars),
+            HoveredVariableValue::Builtin {
+                description: String::from("Unix seconds"),
+            }
+        );
+        assert_eq!(
+            resolve_hovered_variable("missing", &vars),
+            HoveredVariableValue::Undefined
+        );
+    }
+
+    #[test]
+    fn autocomplete_popup_accepts_on_tab_and_keeps_focus() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let vars = vec![Variable::new("arctic", "http://localhost:9090")];
+        let mut text = String::from("{{ar");
+        let mut edit_id = egui::Id::NULL;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_tab")
+                    .show(ui);
+                edit_id = output.response.id;
+                ctx.memory_mut(|m| m.request_focus(edit_id));
+            });
+        });
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_tab")
+                    .show(ui);
+                maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        let mut tab_input = egui::RawInput::default();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut accepted = false;
+        let _ = ctx.run(tab_input, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_tab")
+                    .show(ui);
+                accepted = maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        assert!(accepted);
+        assert_eq!(text, "{{arctic}}");
+        assert!(!consumed_enter_for(&ctx, edit_id));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+    }
+
+    #[test]
+    fn autocomplete_popup_accepts_on_enter_without_surrendering_send() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let vars = vec![Variable::new("arctic", "http://localhost:9090")];
+        let mut text = String::from("{{");
+        let mut edit_id = egui::Id::NULL;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_enter")
+                    .show(ui);
+                edit_id = output.response.id;
+                ctx.memory_mut(|m| m.request_focus(edit_id));
+            });
+        });
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_enter")
+                    .show(ui);
+                maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        let mut enter_input = egui::RawInput::default();
+        enter_input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut accepted = false;
+        let mut lost_focus = false;
+        let _ = ctx.run(enter_input, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_enter")
+                    .show(ui);
+                lost_focus = output.response.lost_focus();
+                accepted = maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        assert!(accepted);
+        assert!(!lost_focus);
+        assert!(consumed_enter_for(&ctx, edit_id));
+        assert_eq!(text, "{{arctic}}");
+    }
+
+    #[test]
+    fn autocomplete_popup_accepts_on_click() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::palette_for(crate::state::AppTheme::Light);
+        let vars = vec![Variable::new("arctic", "http://localhost:9090")];
+        let mut text = String::from("{{ar");
+        let mut edit_id = egui::Id::NULL;
+        let mut anchor_rect = Rect::NOTHING;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_click")
+                    .show(ui);
+                edit_id = output.response.id;
+                anchor_rect = output.response.rect;
+                ctx.memory_mut(|m| m.request_focus(edit_id));
+            });
+        });
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_click")
+                    .show(ui);
+                anchor_rect = output.response.rect;
+                maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    anchor_rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        let click_pos = egui::pos2(anchor_rect.left() + 24.0, anchor_rect.bottom() + 16.0);
+        let mut hover_input = egui::RawInput::default();
+        hover_input.events.push(egui::Event::PointerMoved(click_pos));
+        let _ = ctx.run(hover_input, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_click")
+                    .show(ui);
+                maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        let mut click_input = egui::RawInput::default();
+        click_input.events.push(egui::Event::PointerMoved(click_pos));
+        click_input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut accepted = false;
+        let _ = ctx.run(click_input, |ctx| {
+            begin_frame(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::TextEdit::singleline(&mut text)
+                    .id_salt("test_url_click")
+                    .show(ui);
+                accepted = maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    output.response.id,
+                    output.response.rect,
+                    output.response.has_focus(),
+                    &mut text,
+                    &vars,
+                );
+            });
+        });
+
+        assert!(accepted);
+        assert_eq!(text, "{{arctic}}");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
     }
 }

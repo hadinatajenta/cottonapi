@@ -1,16 +1,16 @@
 use cottonapi_core::{ApiKeyPlacement, Auth, Variable};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Ui};
 
-use crate::autocomplete::maybe_var_autocomplete;
+use crate::autocomplete::{maybe_var_autocomplete, maybe_var_hover_tooltip};
 use crate::state::{CollectionSectionTab, CollectionTabState, OpenTab, WorkspaceState};
 use crate::theme::Palette;
 use crate::ui_kit::{
     caption, col_rects, draw_table_row_frame, field_label, icon, icon_button, kv_table,
-    password_input, pill, primary_button, styled_text_input, table_cell_text, table_container,
-    table_header_cell, underline_tab, KvTableConfig,
+    password_input_output, pill, primary_button, styled_text_input_output, table_cell_text,
+    table_cell_text_output, table_container, table_header_cell, underline_tab, KvTableConfig,
 };
 use crate::views::contracts;
-use crate::views::request_pane::render_script_editor;
+use crate::views::request_pane::render_script_editor_with_vars;
 use crate::views::UiAction;
 
 pub fn render(
@@ -20,7 +20,7 @@ pub fn render(
     col_tab: &CollectionTabState,
     actions: &mut Vec<UiAction>,
 ) {
-    let active_vars = state.active_env_variables();
+    let active_vars = state.variables_for_collection(col_tab.collection_idx);
     let Some(entry) = state.collections.get(col_tab.collection_idx) else {
         caption(ui, palette, "Collection no longer exists.");
         return;
@@ -181,13 +181,14 @@ pub fn render(
 
             match next_tab {
                 CollectionSectionTab::Script => {
-                    if render_script_editor(
+                    if render_script_editor_with_vars(
                         ui,
                         palette,
                         ("col_script", col_tab.id),
                         &mut next_script_tab,
                         &mut entry.collection.root.scripts,
                         "Collection scripts execute before/after every request in this collection.",
+                        &active_vars,
                     ) {
                         changed = true;
                     }
@@ -234,6 +235,7 @@ pub fn render(
                         palette,
                         col_tab.id,
                         &mut entry.collection.root.variables,
+                        &active_vars,
                     ) {
                         changed = true;
                     }
@@ -366,7 +368,7 @@ fn render_collection_auth(
         }
         Auth::Bearer { token } => {
             field_label(ui, palette, "Token");
-            let resp = password_input(
+            let output = password_input_output(
                 ui,
                 palette,
                 ("col_auth_bearer", tab_id),
@@ -375,6 +377,7 @@ fn render_collection_auth(
                 "{{token}}",
                 field_w,
             );
+            let resp = &output.response;
             if resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -388,10 +391,13 @@ fn render_collection_auth(
             {
                 changed = true;
             }
+            if *show_secret {
+                maybe_var_hover_tooltip(ui, palette, &output, token, active_vars);
+            }
         }
         Auth::Basic { username, password } => {
             field_label(ui, palette, "Username");
-            let u_resp = styled_text_input(
+            let u_output = styled_text_input_output(
                 ui,
                 palette,
                 ("col_auth_user", tab_id),
@@ -399,6 +405,7 @@ fn render_collection_auth(
                 "username",
                 field_w,
             );
+            let u_resp = &u_output.response;
             if u_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -412,9 +419,10 @@ fn render_collection_auth(
             {
                 changed = true;
             }
+            maybe_var_hover_tooltip(ui, palette, &u_output, username, active_vars);
             ui.add_space(8.0);
             field_label(ui, palette, "Password");
-            let p_resp = password_input(
+            let p_output = password_input_output(
                 ui,
                 palette,
                 ("col_auth_pass", tab_id),
@@ -423,6 +431,7 @@ fn render_collection_auth(
                 "password",
                 field_w,
             );
+            let p_resp = &p_output.response;
             if p_resp.changed()
                 || maybe_var_autocomplete(
                     ui,
@@ -436,6 +445,9 @@ fn render_collection_auth(
             {
                 changed = true;
             }
+            if *show_secret {
+                maybe_var_hover_tooltip(ui, palette, &p_output, password, active_vars);
+            }
         }
         Auth::ApiKey {
             key,
@@ -443,21 +455,32 @@ fn render_collection_auth(
             placement,
         } => {
             field_label(ui, palette, "Key Name");
-            if styled_text_input(
+            let k_output = styled_text_input_output(
                 ui,
                 palette,
                 ("col_auth_apikey_name", tab_id),
                 key,
                 "X-API-Key",
                 field_w,
-            )
-            .changed()
+            );
+            let k_resp = &k_output.response;
+            if k_resp.changed()
+                || maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    k_resp.id,
+                    k_resp.rect,
+                    k_resp.has_focus(),
+                    key,
+                    active_vars,
+                )
             {
                 changed = true;
             }
+            maybe_var_hover_tooltip(ui, palette, &k_output, key, active_vars);
             ui.add_space(8.0);
             field_label(ui, palette, "Value");
-            if password_input(
+            let v_output = password_input_output(
                 ui,
                 palette,
                 ("col_auth_apikey_val", tab_id),
@@ -465,10 +488,23 @@ fn render_collection_auth(
                 show_secret,
                 "{{api_key}}",
                 field_w,
-            )
-            .changed()
+            );
+            let v_resp = &v_output.response;
+            if v_resp.changed()
+                || maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    v_resp.id,
+                    v_resp.rect,
+                    v_resp.has_focus(),
+                    value,
+                    active_vars,
+                )
             {
                 changed = true;
+            }
+            if *show_secret {
+                maybe_var_hover_tooltip(ui, palette, &v_output, value, active_vars);
             }
             ui.add_space(8.0);
             field_label(ui, palette, "Add to");
@@ -510,6 +546,7 @@ fn render_collection_variables_table(
     palette: Palette,
     tab_id: u64,
     variables: &mut Vec<Variable>,
+    active_vars: &[Variable],
 ) -> bool {
     let mut changed = false;
     let avail = (ui.available_width() - 12.0).max(320.0);
@@ -593,7 +630,7 @@ fn render_collection_variables_table(
                 changed = true;
             }
 
-            if table_cell_text(
+            let val_output = table_cell_text_output(
                 ui,
                 palette,
                 cols[2],
@@ -603,10 +640,23 @@ fn render_collection_variables_table(
                 true,
                 var.secret,
                 None,
-            )
-            .changed()
+            );
+            let val_resp = &val_output.response;
+            if val_resp.changed()
+                || maybe_var_autocomplete(
+                    ui,
+                    palette,
+                    val_resp.id,
+                    cols[2],
+                    val_resp.has_focus(),
+                    &mut var.value,
+                    active_vars,
+                )
             {
                 changed = true;
+            }
+            if !var.secret {
+                maybe_var_hover_tooltip(ui, palette, &val_output, &var.value, active_vars);
             }
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cols[3]), |ui| {
@@ -677,13 +727,22 @@ fn render_collection_variables_table(
             false,
             None,
         );
+        let g_val_ac = maybe_var_autocomplete(
+            ui,
+            palette,
+            g_val.id,
+            gcols[2],
+            g_val.has_focus(),
+            &mut ghost_val,
+            active_vars,
+        );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(gcols[3]), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.checkbox(&mut ghost_secret, "");
             });
         });
 
-        if (g_name.changed() || g_val.changed())
+        if (g_name.changed() || g_val.changed() || g_val_ac)
             && (!ghost_name.is_empty() || !ghost_val.is_empty())
         {
             let mut new_var = Variable::new(ghost_name, ghost_val);

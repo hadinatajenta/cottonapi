@@ -2,7 +2,7 @@ mod curl;
 mod har;
 mod report;
 
-pub use curl::{parse_curl, to_curl};
+pub use curl::{looks_like_curl, parse_curl, to_curl};
 pub use report::{ImportReport, SourceKind};
 
 use cottonapi_core::{Collection, ImportError, ImportOutput, Item, Request};

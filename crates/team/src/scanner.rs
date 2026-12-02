@@ -119,6 +119,32 @@ fn is_long_key(text: &str, start: usize, end: usize, candidate: &str) -> bool {
         && !starts_with_http(candidate)
         && !is_placeholder(text, start, end)
         && !follows_url_scheme(text, start)
+        && !is_uuid(candidate)
+        && !is_relative_url_path(candidate)
+        && !follows_placeholder(text, start)
+}
+
+fn is_uuid(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, &byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn is_relative_url_path(candidate: &str) -> bool {
+    candidate.starts_with('/') && candidate.bytes().filter(|&byte| byte == b'/').count() >= 2
+}
+
+fn follows_placeholder(text: &str, start: usize) -> bool {
+    text.get(..start)
+        .is_some_and(|prefix| prefix.ends_with("}}"))
 }
 
 fn starts_with_http(candidate: &str) -> bool {
@@ -155,6 +181,14 @@ fn bearer_tokens(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
 
     for (index, _) in text.char_indices() {
+        if index > 0 {
+            let Some(prev) = text.get(..index).and_then(|prefix| prefix.chars().next_back()) else {
+                continue;
+            };
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                continue;
+            }
+        }
         let Some(rest) = text.get(index..) else {
             continue;
         };
@@ -321,5 +355,21 @@ mod tests {
 
         assert!(kinds.contains(&FindingKind::BearerToken));
         assert!(kinds.contains(&FindingKind::Jwt));
+    }
+
+    #[test]
+    fn ignores_uuids_and_relative_url_paths() {
+        let text = "{\"url\":\"{{base_url}}/api/v1/customers/orders/history\",\"id\":\"550e8400-e29b-41d4-a716-446655440000\"}";
+
+        let findings = scan_text("request", text);
+
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn ignores_bearer_inside_longer_word() {
+        let findings = scan_text("docs", "cupbearer 1234567890");
+
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }
 }

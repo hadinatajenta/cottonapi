@@ -1394,6 +1394,69 @@ impl WorkspaceState {
         merged
     }
 
+    pub fn variables_for_collection(&self, collection_idx: usize) -> Vec<Variable> {
+        let mut merged = Vec::new();
+        if let Some(entry) = self.collections.get(collection_idx) {
+            merge_effective_variables(&entry.collection.root.variables, &mut merged);
+            if let Some(active_name) = self.active_env.as_deref() {
+                if let Some(env) = entry
+                    .collection
+                    .environments
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(active_name))
+                {
+                    merge_effective_variables(&env.variables, &mut merged);
+                }
+            }
+        }
+        if let Some(active_name) = self.active_env.as_deref() {
+            if let Some(env) = self
+                .standalone_environments
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(active_name))
+            {
+                merge_effective_variables(&env.variables, &mut merged);
+            }
+        }
+        merged
+    }
+
+    pub fn variables_for_request_tab(&self, tab: &RequestTabState) -> Vec<Variable> {
+        let mut merged = Vec::new();
+        if let Some(req_ref) = &tab.source {
+            if let Some(entry) = self.collections.get(req_ref.collection_idx) {
+                merge_effective_variables(&entry.collection.root.variables, &mut merged);
+                if let Some(active_name) = self.active_env.as_deref() {
+                    if let Some(env) = entry
+                        .collection
+                        .environments
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(active_name))
+                    {
+                        merge_effective_variables(&env.variables, &mut merged);
+                    }
+                }
+                let ancestor_indices = &req_ref.path[..req_ref.path.len().saturating_sub(1)];
+                for folder in collect_folder_ancestors(&entry.collection.root, ancestor_indices) {
+                    merge_effective_variables(&folder.variables, &mut merged);
+                }
+            }
+            if let Some(active_name) = self.active_env.as_deref() {
+                if let Some(env) = self
+                    .standalone_environments
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(active_name))
+                {
+                    merge_effective_variables(&env.variables, &mut merged);
+                }
+            }
+        } else {
+            merge_effective_variables(&self.active_env_variables(), &mut merged);
+        }
+        merge_effective_variables(&tab.request.variables, &mut merged);
+        merged
+    }
+
     pub fn execution_context_for_tab(&self, tab: &RequestTabState) -> ExecutionContext {
         let mut ctx = if let Some(req_ref) = &tab.source {
             if let Some(entry) = self.collections.get(req_ref.collection_idx) {
@@ -1549,6 +1612,21 @@ fn merge_variables(source: &[Variable], target: &mut Vec<Variable>) {
     for var in source {
         if let Some(existing) = target.iter_mut().find(|item| item.name == var.name) {
             *existing = var.clone();
+        } else {
+            target.push(var.clone());
+        }
+    }
+}
+
+fn merge_effective_variables(source: &[Variable], target: &mut Vec<Variable>) {
+    for var in source {
+        if var.name.is_empty() {
+            continue;
+        }
+        if let Some(existing) = target.iter_mut().find(|item| item.name == var.name) {
+            if var.enabled || !existing.enabled {
+                *existing = var.clone();
+            }
         } else {
             target.push(var.clone());
         }
@@ -1761,6 +1839,23 @@ pub fn pretty_json_if_valid(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+pub fn filter_collection(collection: &Collection, query: &str) -> Option<Vec<FilteredNode>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(filter_folder(&collection.root, "", &[]));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    if collection.name.to_ascii_lowercase().contains(&needle) {
+        return Some(filter_folder(&collection.root, "", &[]));
+    }
+    let nodes = filter_folder(&collection.root, trimmed, &[]);
+    if nodes.is_empty() {
+        None
+    } else {
+        Some(nodes)
+    }
 }
 
 pub fn filter_folder(folder: &Folder, query: &str, prefix: &[usize]) -> Vec<FilteredNode> {
@@ -2031,6 +2126,54 @@ mod tests {
     }
 
     #[test]
+    fn variables_for_request_tab_merges_all_scopes_in_precedence_order() {
+        let mut ws = WorkspaceState::new();
+        let mut col = Collection::new("API");
+        col.root
+            .variables
+            .push(Variable::new("arctic", "http://col-root"));
+        col.root
+            .variables
+            .push(Variable::new("shared", "from-root"));
+        col.environments.push(Environment {
+            name: "local".into(),
+            variables: vec![Variable::new("shared", "from-env")],
+        });
+        let mut folder = Folder::new("v1");
+        folder
+            .variables
+            .push(Variable::new("folder_host", "http://folder"));
+        let mut req = Request::new("Get", Method::new("GET"), "{{arctic}}/ping");
+        req.variables.push(Variable::new("req_only", "42"));
+        req.variables.push(Variable {
+            enabled: false,
+            ..Variable::new("arctic", "disabled-override")
+        });
+        folder.items.push(Item::Request(Box::new(req)));
+        col.root.items.push(Item::Folder(Box::new(folder)));
+        let c_idx = ws.add_collection(col, None, "workspace");
+        ws.active_env = Some("local".into());
+
+        let first = ws.first_request_ref(c_idx).expect("first req");
+        ws.open_request_tab(first);
+        let tab = ws.active_request_tab().expect("active tab");
+        let vars = ws.variables_for_request_tab(tab);
+
+        assert!(vars
+            .iter()
+            .any(|v| v.name == "arctic" && v.enabled && v.value == "http://col-root"));
+        assert!(vars
+            .iter()
+            .any(|v| v.name == "shared" && v.enabled && v.value == "from-env"));
+        assert!(vars
+            .iter()
+            .any(|v| v.name == "folder_host" && v.enabled && v.value == "http://folder"));
+        assert!(vars
+            .iter()
+            .any(|v| v.name == "req_only" && v.enabled && v.value == "42"));
+    }
+
+    #[test]
     fn history_caps_at_200_and_opens_tabs() {
         let mut ws = WorkspaceState::new();
         for i in 0..210 {
@@ -2205,5 +2348,31 @@ mod tests {
         assert_eq!(graph.contracts[0].findings[0].column.as_deref(), Some("is_active"));
         assert_eq!(graph.unmapped_endpoints[0].candidates[0].score, 0.1);
         assert_eq!(graph.orphan_tables[0].name, "tbl_unused");
+    }
+
+    #[test]
+    fn filter_collection_matches_exact_and_partial_collection_name() {
+        let mut col = Collection::new("Arctic QRIS API");
+        col.root.items.push(Item::Request(Box::new(Request::new(
+            "Get Image",
+            Method::new("GET"),
+            "{{arctic}}/api/v1/image-qris/get-image",
+        ))));
+
+        let exact = super::filter_collection(&col, "Arctic QRIS API").expect("exact match");
+        assert_eq!(exact.len(), 1);
+
+        let partial = super::filter_collection(&col, "qris api").expect("partial match");
+        assert_eq!(partial.len(), 1);
+
+        let req_match = super::filter_collection(&col, "get-image").expect("request match");
+        assert_eq!(req_match.len(), 1);
+
+        assert!(super::filter_collection(&col, "nonexistent-service").is_none());
+
+        let empty_col = Collection::new("Empty Billing");
+        let empty_match =
+            super::filter_collection(&empty_col, "Empty Billing").expect("empty col match");
+        assert!(empty_match.is_empty());
     }
 }

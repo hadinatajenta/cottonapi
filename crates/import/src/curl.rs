@@ -3,15 +3,48 @@ use cottonapi_core::{
     Request,
 };
 
+pub fn looks_like_curl(input: &str) -> bool {
+    let trimmed = strip_shell_prompt(input);
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_curl_binary(first) && parts.next().is_some()
+}
+
+fn strip_shell_prompt(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix('$') {
+        let after = rest.trim_start();
+        if after
+            .split_whitespace()
+            .next()
+            .is_some_and(is_curl_binary)
+        {
+            return after;
+        }
+    }
+    trimmed
+}
+
+fn is_curl_binary(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower == "curl"
+        || lower == "curl.exe"
+        || lower.ends_with("/curl")
+        || lower.ends_with("\\curl")
+        || lower.ends_with("\\curl.exe")
+}
+
 pub fn parse_curl(input: &str) -> Result<Request, ImportError> {
-    let tokens = tokenize_shell(input)?;
+    let normalized = strip_shell_prompt(input);
+    let tokens = tokenize_shell(normalized)?;
     if tokens.is_empty() {
         return Err(ImportError::parse(None, None, "empty curl command"));
     }
 
     let cmd = tokens[0].as_str();
-    let is_curl = cmd == "curl" || cmd == "curl.exe" || cmd.ends_with("/curl");
-    if !is_curl {
+    if !is_curl_binary(cmd) {
         return Err(ImportError::parse(
             None,
             None,
@@ -74,6 +107,19 @@ pub fn parse_curl(input: &str) -> Result<Request, ImportError> {
                 }
                 "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
                     let val = take_arg(attached_val, &tokens, &mut idx, flag)?;
+                    data_chunks.push((false, val));
+                }
+                "--json" => {
+                    let val = take_arg(attached_val, &tokens, &mut idx, flag)?;
+                    if find_content_type(&headers).is_none() {
+                        headers.push(KeyValue::new("Content-Type", "application/json"));
+                    }
+                    if !headers
+                        .iter()
+                        .any(|header| header.name.eq_ignore_ascii_case("accept"))
+                    {
+                        headers.push(KeyValue::new("Accept", "application/json"));
+                    }
                     data_chunks.push((false, val));
                 }
                 "--data-urlencode" => {
@@ -1104,5 +1150,32 @@ mod tests {
         let file_cmd = to_curl(&file_req);
         assert!(file_cmd.contains("--data-binary '@/tmp/data.bin'"));
         assert!(file_cmd.contains("Content-Type: application/octet-stream"));
+    }
+
+    #[test]
+    fn looks_like_curl_and_parses_prompt_and_json_flag() {
+        assert!(super::looks_like_curl("curl https://api.dev/ping"));
+        assert!(super::looks_like_curl("  $ curl -X POST https://api.dev/items"));
+        assert!(super::looks_like_curl("CURL.EXE --url https://api.dev/items"));
+        assert!(!super::looks_like_curl("curl"));
+        assert!(!super::looks_like_curl("https://curl.se/docs"));
+        assert!(!super::looks_like_curl(""));
+
+        let req = parse_curl(r#"$ curl https://api.dev/items --json '{"name":"demo"}'"#)
+            .expect("parse prompt and --json");
+        assert_eq!(req.method.as_str(), "POST");
+        assert_eq!(req.url, "https://api.dev/items");
+        assert!(req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-type") && h.value == "application/json"));
+        assert!(req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("accept") && h.value == "application/json"));
+        assert_eq!(
+            req.body,
+            Body::raw(RawLanguage::Json, r#"{"name":"demo"}"#)
+        );
     }
 }
